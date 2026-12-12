@@ -12,6 +12,7 @@ def render_tool_header(
     is_running: bool = False,
     spinner_frame: str = "",
     is_error: bool = False,
+    is_warning: bool = False,
     display_name: str = "",
     elapsed_str: str = "",
     elapsed_s: Optional[float] = None,
@@ -86,6 +87,9 @@ def render_tool_header(
         summary = target_summary or ""
     elif tl in ("agent_note", "note"):
         t_name = "Agent note"
+        summary = target_summary
+    elif tl == "orchestrator":
+        t_name = "Orchestrator"
         summary = target_summary
     elif tl == "ask":
         t_name = "Ask"
@@ -209,6 +213,24 @@ def render_tool_header(
         text.append(" [failed]", style="dim #f85149")
         return text
 
+    if is_warning:
+        # A non-fatal error: the tool could not run, but the turn continues.
+        # Amber instead of red so it reads as a notice, not a failed run.
+        glyph = "○  " if is_expanded else "●  "
+        text.append(glyph, style="bold #d29922")
+        text.append(f"{t_name}", style="bold #d29922")
+        if is_background:
+            text.append(" · ", style="dim #6e7681")
+            text.append(" background ", style="bold #21262d on #8b949e")
+            if should_show_time:
+                text.append(f" {elapsed_str}", style="dim #d29922")
+        elif should_show_time:
+            text.append(f"  {elapsed_str}", style="dim #d29922")
+        if summary_line and summary_line.lower() not in ("failed", "execution failed"):
+            text.append(f" {summary_line}", style="#e3b341")
+        text.append(" [skipped]", style="dim #d29922")
+        return text
+
     is_sum = tl in ("summarizing", "summarize", "compact", "context_compact")
     if is_sum:
         if is_running:
@@ -318,16 +340,20 @@ def render_edit_diff_side_by_side(diff_entries: List[tuple], target_file: str = 
     return render_edit_diff_opencode(diff_entries, target_file)
 
 
+
+
 def render_command_output(stdout: str, stderr: str, cmd: str = "") -> Text:
     output = Text()
     out_s = (stdout or "").strip()
     err_s = (stderr or "").strip()
 
+    # If stdout merely echos the command line invocation itself, strip that echo
     if cmd and cmd.strip():
         c_clean = cmd.strip()
         if out_s == c_clean:
             out_s = ""
         elif out_s.startswith(c_clean) and len(out_s) > len(c_clean):
+            # If the output starts with the command line followed by newline, remove that echo
             rest = out_s[len(c_clean):].lstrip("\r\n")
             out_s = rest.strip()
 
@@ -346,5 +372,278 @@ def render_command_output(stdout: str, stderr: str, cmd: str = "") -> Text:
         output.append("  (No output)\n", style="dim #8b949e")
     return output
 
+
+# ---------------------------------------------------------------------------
+# Internal markup hygiene for streamed subagent text
+# ---------------------------------------------------------------------------
+#
+# A subagent's model output carries the same XML-ish protocol as the lead
+# agent: <tool:...>, <|tool_call>, <arg_value>,  thinking tags with an id
+# suffix, and so on.  The chat must never print those, not even half of one
+# when a tag is split across two token deltas.  These helpers are shared by
+# the worker (which streams deltas) and the subagent window (which renders
+# both live and replayed sessions).
+
+import re as _re
+
+_TOOL_BLOCK_RE = _re.compile(
+    r"<(?:tool:[A-Za-z0-9_]+|tool_call|function_call)\b[\s\S]*?"
+    r"(?:/>|</(?:tool:)?[A-Za-z0-9_]+>|</tool_call>|</function_call>)",
+    _re.IGNORECASE,
+)
+_TOOL_TAG_RE = _re.compile(
+    r"</?(?:tool:[A-Za-z0-9_]+|tool_call|function_call|tool_response)\b[^>]*>",
+    _re.IGNORECASE,
+)
+_ARG_TAG_RE = _re.compile(
+    r"</?(?:arg_key|arg_value)(?::[^>]*)?(?:\s[^>]*)?>",
+    _re.IGNORECASE,
+)
+_THINK_TAG_RE = _re.compile(r"</?(?:think|thought)(?::[^>]*)?>", _re.IGNORECASE)
+_THINK_OPEN_RE = _re.compile(r"<(?:think|thought)(?::[^>]*)?>", _re.IGNORECASE)
+_THINK_CLOSE_RE = _re.compile(r"</(?:think|thought)(?::[^>]*)?>", _re.IGNORECASE)
+_CHANNEL_RE = _re.compile(r"<\|?channel\|?>(?:thought\b)?", _re.IGNORECASE)
+_SUBAGENT_TAG_RE = _re.compile(r"</?(?:subagent|task)\b[^>]*>", _re.IGNORECASE)
+_PIPE_TOOL_BLOCK_RE = _re.compile(r"<\|tool_call>[\s\S]*?(?:<tool_call\|>|$)", _re.IGNORECASE)
+_PIPE_TOOL_TAG_RE = _re.compile(r"</?\|?(?:tool_call|tool_response)\|?>", _re.IGNORECASE)
+_PARTIAL_TAG_RE = _re.compile(
+    r"</?(?:tool:[A-Za-z0-9_]*|tool_call|function_call|tool_response|arg_key|arg_value"
+    r"|subagent|task|think|thought)(?::[^>]*)?[^>]*$",
+    _re.IGNORECASE,
+)
+
+_TAG_PREFIXES = (
+    "tool:",
+    "/tool:",
+    "tool_call",
+    "/tool_call",
+    "|tool_call",
+    "tool_response",
+    "/tool_response",
+    "|tool_response",
+    "function_call",
+    "/function_call",
+    "arg_key",
+    "/arg_key",
+    "arg_value",
+    "/arg_value",
+    "think",
+    "/think",
+    "thought",
+    "/thought",
+    "subagent",
+    "/subagent",
+    "task",
+    "/task",
+    "channel",
+    "|channel",
+    "!",
+    "?",
+)
+
+
+def _looks_like_tag(tail: str) -> bool:
+    """True when ``tail`` starts with ``<`` and may become a protocol tag."""
+    if not tail.startswith("<"):
+        return False
+    rest = tail[1:].lstrip()
+    if not rest:
+        return True
+    low = rest.lower()
+    return any(low.startswith(prefix) or prefix.startswith(low) for prefix in _TAG_PREFIXES)
+
+
+def _tag_end(tail: str) -> int:
+    """Index just past the complete protocol tag at the start of ``tail``.
+
+    Returns -1 when the tag is still incomplete.  Tool calls may carry file
+    content with ``>`` inside a quoted attribute, so a plain ``find(">")`` is
+    not enough: wait for ``/>`` or the matching closing tag.
+    """
+    low = tail.lower()
+    if low.startswith("<|tool_call"):
+        end = low.find("<tool_call|>")
+        return end + len("<tool_call|>") if end >= 0 else -1
+    if low.startswith("<|tool_response"):
+        end = low.find("<tool_response|>")
+        return end + len("<tool_response|>") if end >= 0 else -1
+    if (
+        low.startswith("<tool:")
+        or low.startswith("<tool_call")
+        or low.startswith("<function_call")
+    ):
+        self_close = low.find("/>")
+        close = -1
+        for marker in ("</tool:", "</tool_call>", "</function_call>"):
+            idx = low.find(marker)
+            if idx >= 0 and (close < 0 or idx < close):
+                close = idx
+        if close >= 0:
+            gt = tail.find(">", close)
+            return gt + 1 if gt >= 0 else -1
+        if self_close >= 0:
+            return self_close + 2
+        return -1
+    gt = tail.find(">")
+    return gt + 1 if gt >= 0 else -1
+
+
+def strip_internal_markup(text: str, keep_thinking: bool = False) -> str:
+    """Remove the model's XML tool protocol from prose.
+
+    ``keep_thinking`` leaves ``<think...>`` markers in place for callers that
+    split reasoning out of the visible answer themselves.  Everything else -
+    tool calls, argument wrappers, subagent markers, channel markers - is
+    always removed.
+    """
+    if not text:
+        return ""
+    clean = str(text)
+    clean = _PIPE_TOOL_BLOCK_RE.sub("", clean)
+    clean = _TOOL_BLOCK_RE.sub("", clean)
+    clean = _TOOL_TAG_RE.sub("", clean)
+    clean = _PIPE_TOOL_TAG_RE.sub("", clean)
+    clean = _ARG_TAG_RE.sub("", clean)
+    clean = _SUBAGENT_TAG_RE.sub("", clean)
+    clean = _CHANNEL_RE.sub("", clean)
+    if not keep_thinking:
+        clean = _THINK_TAG_RE.sub("", clean)
+    # A tag truncated at the very end of a replay is a partial tool call; drop
+    # it rather than showing half an attribute list.
+    clean = _PARTIAL_TAG_RE.sub("", clean)
+    return clean
+
+
+def split_thinking_text(text: str) -> tuple[str, str]:
+    """Split provider-embedded reasoning from the visible answer.
+
+    Some models stream reasoning as ordinary content and only emit a closing
+    ``</think:ID>`` marker (or an opening ``<think>`` with no close), so the
+    thinking block has to be recovered from the text itself.  Returns
+    ``(thinking, prose)`` with the markers removed.
+    """
+    if not text:
+        return "", ""
+    raw = str(text)
+    close = _THINK_CLOSE_RE.search(raw)
+    if close is not None:
+        thinking = raw[:close.start()]
+        prose = raw[close.end():]
+    else:
+        opened = _THINK_OPEN_RE.search(raw)
+        if opened is None:
+            return "", raw
+        thinking = raw[opened.end():]
+        prose = raw[:opened.start()]
+    thinking = _THINK_TAG_RE.sub("", thinking).strip()
+    prose = _THINK_TAG_RE.sub("", prose).lstrip("\r\n")
+    return thinking, prose
+
+
+class StreamingMarkupFilter:
+    """Incremental cleaner for token streams.
+
+    A tag split across two deltas used to leak its tail (``ite path=...``)
+    because each delta was cleaned on its own.  This keeps the unfinished tail
+    buffered until the tag is complete, and drops an unterminated tool tag at
+    the end of a turn instead of printing it.
+    """
+
+    def __init__(self, keep_thinking: bool = True, max_buffer: int = 200_000):
+        self.keep_thinking = bool(keep_thinking)
+        self.max_buffer = int(max_buffer)
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        chunk = str(chunk or "")
+        if not chunk and not self._buf:
+            return ""
+        self._buf += chunk
+        out: List[str] = []
+        while True:
+            lt = self._buf.find("<")
+            if lt < 0:
+                out.append(self._buf)
+                self._buf = ""
+                break
+            if lt > 0:
+                out.append(self._buf[:lt])
+                self._buf = self._buf[lt:]
+            tail = self._buf
+            if not _looks_like_tag(tail):
+                # A comparison or a stray "<" in prose, not a protocol tag.
+                out.append("<")
+                self._buf = tail[1:]
+                continue
+            end = _tag_end(tail)
+            if end < 0:
+                if len(self._buf) > self.max_buffer:
+                    # A runaway tool call (huge file write).  It is still a
+                    # tool call, not prose; drop it and wait for the next one.
+                    self._buf = ""
+                break
+            tag = tail[:end]
+            if self.keep_thinking and _THINK_TAG_RE.fullmatch(tag):
+                out.append(tag)
+            self._buf = tail[end:]
+        return strip_internal_markup("".join(out), keep_thinking=self.keep_thinking)
+
+    def flush(self) -> str:
+        """Return any safe prose left in the buffer, dropping a partial tag."""
+        tail, self._buf = self._buf, ""
+        if not tail:
+            return ""
+        if _looks_like_tag(tail):
+            return ""
+        return strip_internal_markup(tail, keep_thinking=self.keep_thinking)
+
+    def pending_tool(self) -> tuple:
+        """Name/target of the tool tag that is still being written, if any.
+
+        ``feed`` holds back an unfinished ``<tool:...>`` so its tail never
+        leaks into prose. The same buffer is exactly what the lead agent shows
+        as its live "Edit file X" line while the model types the call - this
+        exposes it so a subagent window can show the identical row instead of
+        looking frozen until the whole tool call has been generated.
+        """
+        buf = self._buf
+        if not buf.startswith("<"):
+            return "", ""
+        low = buf.lower()
+        if not (
+            low.startswith("<tool:")
+            or low.startswith("<tool_call")
+            or low.startswith("<function_call")
+            or low.startswith("<|tool_call")
+        ):
+            return "", ""
+        m = _re.match(r"<\s*tool\s*:\s*([A-Za-z0-9_]+)(?=[\s/>])", buf, _re.IGNORECASE)
+        if not m:
+            m = _re.match(
+                r"<\s*\|\s*tool_call\s*>\s*(?:call\s*:)?\s*([A-Za-z0-9_]+)(?=[\s/>])",
+                buf,
+                _re.IGNORECASE,
+            )
+        if not m:
+            m = _re.match(
+                r"<\s*(?:tool_call|function_call)\b[^>]*?\b(?:name|function)\s*=\s*[\"']?([A-Za-z0-9_]+)(?=[\s\"'>])",
+                buf,
+                _re.IGNORECASE,
+            )
+        if not m:
+            return "", ""
+        name = m.group(1)
+        for key in ("path", "file", "filepath", "command", "cmd", "query", "pattern", "text", "note"):
+            a = _re.search(
+                r"\b" + key + r"\s*=\s*[\"']([^\"'\r\n>]*)",
+                buf,
+                _re.IGNORECASE,
+            )
+            if a:
+                return name, a.group(1)[:160]
+        return name, ""
+
+    def reset(self) -> None:
+        self._buf = ""
 
 

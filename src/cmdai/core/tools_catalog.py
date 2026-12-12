@@ -25,8 +25,8 @@ TOOL_DOCS: List[ToolDoc] = [
     ),
     ToolDoc(
         "cmdai_code",
-        "Control live CMDAI-CODE TUI autonomous software engineer (send detailed natural-language tasks, slash commands, switch modes, inspect status, approve/reject diffs)",
-        '<tool:cmdai_code action="run|command|set_mode|approve|reject|interrupt|status|open|reset|close" workdir="PATH" mode="auto|plan|code">DETAILED_TASK_OR_SLASH_CMD</tool:cmdai_code>',
+        "Control live CMDAI-CODE TUI autonomous software engineer (run tasks, slash commands, switch mode/model/provider/thinking, inspect diffs/context/subagents, manage sessions, run verify/test/review/git/rules/browser)",
+        '<tool:cmdai_code action="run|command|set_mode|set_model|set_provider|set_thinking|approve|reject|interrupt|status|get_diff|get_files|get_context|bg_status|list_sessions|switch_session|new_session|fork|verify|test|review|map|git|rules|browser|shots|open|reset|close" workdir="PATH" mode="auto|plan|code" model="MODEL" provider="PROV" thinking="off|low|medium|high|max" session_id="SID" subcommand="SUB">DETAILED_TASK_OR_SLASH_CMD</tool:cmdai_code>',
         '<tool:cmdai_code action="run" workdir="E:\\Project">Inspect all files and tests in this project, identify why the authentication unit tests are failing, fix the root cause in the source code, and verify the full test suite passes.</tool:cmdai_code>',
     ),
     ToolDoc(

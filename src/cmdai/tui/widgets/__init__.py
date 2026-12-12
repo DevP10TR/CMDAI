@@ -19,10 +19,13 @@ from .cards import (
 )
 from .input_box import (
     ApprovalBar,
+    ApprovalDiffPreview,
     AutoExpandingInput,
     HintRow,
+    QueueBar,
 )
 from .status_bars import (
+    BottomStatusBar,
     SessionNewTabBtn,
     SessionTabCloseBtn,
     SessionTabItem,
@@ -34,12 +37,15 @@ from .status_bars import (
 
 __all__ = [
     "ApprovalBar",
+    "ApprovalDiffPreview",
     "AssistantTurnCard",
     "AutoExpandingInput",
+    "BottomStatusBar",
     "ClickableMessage",
     "HintRow",
     "LiveToolIndicator",
     "LoadingBlock",
+    "QueueBar",
     "SessionNewTabBtn",
     "SessionTabCloseBtn",
     "SessionTabItem",

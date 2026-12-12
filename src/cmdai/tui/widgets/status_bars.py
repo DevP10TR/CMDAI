@@ -534,3 +534,218 @@ class TimelineRail(Vertical):
     def _on_arrow_clicked(self, msg: TimelineArrow.Clicked) -> None:
         msg.stop()
         self.post_message(self.ScrollRequested(msg.direction))
+
+
+class BottomStatusBar(Horizontal):
+    """1-row status bar under #input-card: quick hints on left, micro gauge + token counter · workdir on right."""
+
+    DEFAULT_CSS = """
+    BottomStatusBar {
+        width: 100%;
+        height: 1;
+        background: #000000;
+        padding: 0 3 0 3;
+        margin: 0;
+    }
+    #bottom-status-spacer {
+        width: 1fr;
+        height: 1;
+    }
+    #bottom-token-counter {
+        width: auto;
+        height: 1;
+        color: #8b949e;
+    }
+    #bottom-token-counter:hover {
+        color: #e6edf3;
+    }
+    #bottom-status-sep {
+        width: auto;
+        height: 1;
+        color: #484f58;
+    }
+    #bottom-workdir {
+        width: auto;
+        height: 1;
+        color: #6e7681;
+    }
+    """
+
+    def __init__(self, workdir: str = "", **kwargs):
+        super().__init__(**kwargs)
+        self.workdir = str(workdir or "")
+        self.current_tokens: int = 0
+        self.max_context: int = 128000
+        self.threshold_pct: int = 97
+        self.fmt_mode: str = "short"
+        self.session_in: int = 0
+        self.session_out: int = 0
+        self._displayed_str: str = ""
+        self._target_str: str = ""
+        self._last_color: str = ""
+        self._roll_dir: int = 1
+        self._anim_timer = None
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="bottom-status-spacer")
+        yield Static("", id="bottom-token-counter")
+        yield Static("  ·  ", id="bottom-status-sep")
+        yield Static(self._format_workdir(self.workdir), id="bottom-workdir")
+
+    def on_mount(self) -> None:
+        if not self._displayed_str:
+            self._target_str = self._build_target_str()
+            self._displayed_str = self._target_str
+        self._render_counter()
+
+    @staticmethod
+    def _format_workdir(workdir: str) -> Text:
+        rel = os.path.basename(workdir.rstrip("\\/")) or workdir or "."
+        return Text(rel, style="dim #6e7681")
+
+    @staticmethod
+    def format_token_count(tokens: int) -> str:
+        t = max(0, int(tokens))
+        if t >= 1_000_000:
+            return f"{t / 1_000_000:.1f}M"
+        if t >= 1_000:
+            return f"{t / 1_000:.1f}K"
+        return str(t)
+
+    def _build_target_str(self) -> str:
+        pct = min(100, int(round((self.current_tokens / max(1, self.max_context)) * 100)))
+        if self.fmt_mode == "percent":
+            return f"{pct}%"
+        if self.fmt_mode == "session":
+            in_s = self.format_token_count(self.session_in)
+            out_s = self.format_token_count(self.session_out)
+            return f"{in_s} in / {out_s} out ({pct}%)"
+        return f"{self.format_token_count(self.current_tokens)} ({pct}%)"
+
+    def _current_color(self) -> str:
+        pct = min(100, int(round((self.current_tokens / max(1, self.max_context)) * 100)))
+        warn_at = max(1, int(self.threshold_pct * 0.8))
+        if pct >= self.threshold_pct:
+            return "bold #f85149"
+        if pct >= warn_at:
+            return "bold #d29922"
+        return "#8b949e"
+
+    def set_workdir(self, workdir: str) -> None:
+        w = str(workdir or "")
+        if w == self.workdir:
+            return
+        self.workdir = w
+        try:
+            self.query_one("#bottom-workdir", Static).update(self._format_workdir(self.workdir))
+        except Exception:
+            pass
+
+    def set_tokens(
+        self,
+        tokens: int,
+        max_context: int = 128000,
+        threshold_pct: int = 97,
+        fmt_mode: str = "short",
+        session_in: int = 0,
+        session_out: int = 0,
+        animate: bool = True,
+    ) -> None:
+        prev_tokens = self.current_tokens
+        self.current_tokens = max(0, int(tokens))
+        self.max_context = max(1, int(max_context))
+        self.threshold_pct = max(50, min(99, int(threshold_pct or 97)))
+        self.fmt_mode = str(fmt_mode or "short").lower()
+        self.session_in = max(0, int(session_in))
+        self.session_out = max(0, int(session_out))
+
+        new_target = self._build_target_str()
+        new_color = self._current_color()
+        if new_target == self._target_str and new_color == self._last_color:
+            return
+
+        self._roll_dir = 1 if self.current_tokens >= prev_tokens else -1
+        self._target_str = new_target
+        self._last_color = new_color
+
+        if not animate or not self.is_mounted or not self._displayed_str:
+            self._displayed_str = new_target
+            self._stop_anim()
+            self._render_counter()
+            return
+
+        # If template (non-digit characters / length) changed, seed digits 2 steps behind
+        if len(self._displayed_str) != len(new_target) or any(
+            (a.isdigit() != b.isdigit()) or (not a.isdigit() and a != b)
+            for a, b in zip(self._displayed_str, new_target)
+        ):
+            seeded = []
+            for ch in new_target:
+                if ch.isdigit():
+                    d = (int(ch) - 2 * self._roll_dir) % 10
+                    seeded.append(str(d))
+                else:
+                    seeded.append(ch)
+            self._displayed_str = "".join(seeded)
+            self._render_counter()
+
+        if self._displayed_str == self._target_str:
+            self._stop_anim()
+            self._render_counter()
+            return
+
+        if self._anim_timer is None:
+            try:
+                self._anim_timer = self.set_interval(0.065, self._tick_anim)
+            except Exception:
+                self._displayed_str = self._target_str
+                self._render_counter()
+
+    def _stop_anim(self) -> None:
+        if self._anim_timer is not None:
+            try:
+                self._anim_timer.stop()
+            except Exception:
+                pass
+            self._anim_timer = None
+
+    def _tick_anim(self) -> None:
+        if self._displayed_str == self._target_str or len(self._displayed_str) != len(self._target_str):
+            self._displayed_str = self._target_str
+            self._stop_anim()
+            self._render_counter()
+            return
+
+        next_chars = []
+        changed = False
+        for cur_c, tgt_c in zip(self._displayed_str, self._target_str):
+            if cur_c == tgt_c:
+                next_chars.append(cur_c)
+            elif cur_c.isdigit() and tgt_c.isdigit():
+                d = (int(cur_c) + self._roll_dir) % 10
+                next_chars.append(str(d))
+                changed = True
+            else:
+                next_chars.append(tgt_c)
+                changed = True
+
+        self._displayed_str = "".join(next_chars)
+        self._render_counter()
+        if not changed or self._displayed_str == self._target_str:
+            self._displayed_str = self._target_str
+            self._stop_anim()
+
+    def _render_counter(self) -> None:
+        color = self._last_color or self._current_color()
+        txt = self._displayed_str or self._target_str or self._build_target_str()
+        try:
+            self.query_one("#bottom-token-counter", Static).update(Text(txt, style=color))
+        except Exception:
+            pass
+
+    @on(events.Click, "#bottom-token-counter")
+    def _on_counter_click(self, event: events.Click) -> None:
+        event.stop()
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "_cmd_context"):
+            app._cmd_context()

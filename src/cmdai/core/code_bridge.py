@@ -72,20 +72,23 @@ def _build_isolated_env(code_root: str) -> Dict[str, str]:
     env["PYTHONIOENCODING"] = "utf-8"
 
     self_root = os.path.normcase(os.path.abspath(app_root()))
+    code_src = os.path.join(os.path.abspath(code_root), "src")
     py_path = env.get("PYTHONPATH", "")
+    kept: List[str] = []
+    if os.path.isdir(code_src):
+        kept.append(code_src)
     if py_path:
-        kept = []
         for entry in py_path.split(os.pathsep):
             if not entry:
                 continue
             norm_e = os.path.normcase(os.path.abspath(entry))
-            if norm_e == self_root or norm_e.startswith(self_root + os.sep):
+            if norm_e == self_root or norm_e.startswith(self_root + os.sep) or norm_e == os.path.normcase(code_src):
                 continue
             kept.append(entry)
-        if kept:
-            env["PYTHONPATH"] = os.pathsep.join(kept)
-        else:
-            env.pop("PYTHONPATH", None)
+    if kept:
+        env["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        env.pop("PYTHONPATH", None)
     return env
 
 
@@ -536,7 +539,7 @@ def install_cmdai_code(target_dir: str = "") -> Dict[str, Any]:
 
 
 _ACTIVE_CODE_SESSIONS: Dict[str, Dict[str, Any]] = {}
-_BRIDGE_VERSION = 4
+_BRIDGE_VERSION = 5
 
 
 def _ensure_monitor_window(eff_workdir: str, log_path: str) -> Optional[int]:
@@ -705,16 +708,50 @@ def _ensure_monitor_window(eff_workdir: str, log_path: str) -> Optional[int]:
         "        mod_files = list(getattr(self, '_last_modified_files', []) or [])\n"
         "        diff_stats = dict(getattr(self, '_turn_diff_stats', {}) or {})\n"
         "        pend = bool(getattr(self, '_post_turn_approval_active', False) or getattr(self, '_pending_approval_evt', None))\n"
+        "        ctx_pct = 0\n"
+        "        try:\n"
+        "            max_c = max(1, int(self._dynamic_limit())) if hasattr(self, '_dynamic_limit') else 128000\n"
+        "            chars = sum(len(str(m.get('content', '') or '')) for m in (getattr(self, 'messages', []) or []) if isinstance(m, dict))\n"
+        "            ctx_pct = min(100, int(round(((chars // 4) / max_c) * 100)))\n"
+        "        except Exception:\n"
+        "            ctx_pct = 0\n"
+        "        sub_list = []\n"
+        "        try:\n"
+        "            from cmdai.agent.tasks import BackgroundTaskManager\n"
+        "            mgr = BackgroundTaskManager.get_instance()\n"
+        "            sub_list = [\n"
+        "                {'id': s.get('subagent_id', ''), 'role': s.get('role', ''), 'status': s.get('status', '')}\n"
+        "                for s in (mgr.list_subagents() or [])\n"
+        "            ]\n"
+        "        except Exception:\n"
+        "            sub_list = []\n"
+        "        last_err = ''\n"
+        "        try:\n"
+        "            for m in reversed(getattr(self, 'messages', []) or []):\n"
+        "                if isinstance(m, dict) and str(m.get('role', '')) == 'assistant':\n"
+        "                    c_txt = str(m.get('content', '') or '')\n"
+        "                    if 'error' in c_txt.lower() or c_txt.startswith('⚠'):\n"
+        "                        last_err = c_txt[:240]\n"
+        "                    break\n"
+        "        except Exception:\n"
+        "            pass\n"
         "        return {\n"
         "            'session_id': getattr(self, 'current_session_id', ''),\n"
+        "            'session_title': getattr(self, 'session_title', ''),\n"
         "            'workdir': getattr(self, 'workdir', WORKDIR),\n"
         "            'agent_mode': getattr(self, 'agent_mode', 'auto'),\n"
+        "            'provider': getattr(self, 'current_provider', ''),\n"
         "            'model': getattr(self, 'current_model_id', ''),\n"
+        "            'thinking_level': getattr(self, 'thinking_level', ''),\n"
         "            'is_generating': bool(getattr(self, 'is_generating', False)),\n"
         "            'todo_list': todo_list,\n"
         "            'modified_files': mod_files,\n"
         "            'diff_stats': diff_stats,\n"
         "            'pending_approval': pend,\n"
+        "            'context_pct': ctx_pct,\n"
+        "            'active_subagents': sub_list,\n"
+        "            'open_sessions': list(getattr(self, '_open_session_ids', []) or []),\n"
+        "            'last_error': last_err,\n"
         "        }\n"
         "\n"
         "    def _bridge_loop(self):\n"
@@ -736,19 +773,129 @@ def _ensure_monitor_window(eff_workdir: str, log_path: str) -> Optional[int]:
         "                act = str(req.get('action') or 'run').strip().lower()\n"
         "                task = str(req.get('task') or '').strip()\n"
         "                req_mode = str(req.get('mode') or '').strip().lower()\n"
+        "                req_model = str(req.get('model') or '').strip()\n"
+        "                req_provider = str(req.get('provider') or '').strip()\n"
+        "                req_thinking = str(req.get('thinking') or '').strip().lower()\n"
+        "                req_sess_id = str(req.get('session_id') or '').strip()\n"
+        "                req_subcmd = str(req.get('subcommand') or '').strip()\n"
         "                new_sess = bool(req.get('new_session', False))\n"
         "                timeout_s = max(10, int(req.get('timeout', 300) or 300))\n"
         "                resp_file = os.path.join(IPC_DIR, f'resp_{req_id}.json')\n"
-        "                if act == 'reset' or task == '__RESET__':\n"
+        "                if act in ('reset', 'new_session') or task == '__RESET__':\n"
         "                    self.call_from_thread(self.handle_submit, '/new')\n"
         "                    time.sleep(0.35)\n"
         "                    snap = self._tui_state_snapshot()\n"
-        "                    snap.update({'ok': True, 'response': 'Session reset.', 'tool_calls': []})\n"
+        "                    snap.update({'ok': True, 'action': act, 'response': 'Session reset.', 'tool_calls': []})\n"
         "                    _atomic_write(resp_file, snap)\n"
         "                    continue\n"
         "                if act == 'status':\n"
         "                    snap = self._tui_state_snapshot()\n"
         "                    snap['ok'] = True\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act in ('set_model', 'set_provider'):\n"
+        "                    def _do_set_model(p=req_provider, m=req_model or task, a=act):\n"
+        "                        if hasattr(self, '_on_model_selected'):\n"
+        "                            prov = p or getattr(self, 'current_provider', 'openrouter')\n"
+        "                            mod = m or getattr(self, 'current_model_id', '')\n"
+        "                            if a == 'set_provider' and p:\n"
+        "                                self.current_provider = p\n"
+        "                            if mod:\n"
+        "                                self._on_model_selected((prov, mod))\n"
+        "                        elif p:\n"
+        "                            self.current_provider = p\n"
+        "                    self.call_from_thread(_do_set_model)\n"
+        "                    time.sleep(0.2)\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    snap.update({'ok': True, 'action': act, 'response': f\"Model set to {snap.get('provider')}:{snap.get('model')}.\", 'tool_calls': []})\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act == 'set_thinking':\n"
+        "                    lvl = req_thinking or task.lower() or 'medium'\n"
+        "                    def _do_think(l=lvl):\n"
+        "                        if hasattr(self, '_on_thinking_selected'):\n"
+        "                            self._on_thinking_selected(l)\n"
+        "                        else:\n"
+        "                            self.thinking_level = l\n"
+        "                    self.call_from_thread(_do_think)\n"
+        "                    time.sleep(0.15)\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    snap.update({'ok': True, 'action': act, 'response': f\"Thinking level set to {snap.get('thinking_level') or lvl}.\", 'tool_calls': []})\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act == 'list_sessions':\n"
+        "                    sessions_out = []\n"
+        "                    try:\n"
+        "                        if getattr(self, 'session_manager', None) is not None:\n"
+        "                            sessions_out = list(self.session_manager.list_sessions() or [])[:20]\n"
+        "                    except Exception:\n"
+        "                        sessions_out = []\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    snap.update({'ok': True, 'action': act, 'sessions': sessions_out, 'response': f'Found {len(sessions_out)} sessions.', 'tool_calls': []})\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act == 'switch_session':\n"
+        "                    sid = req_sess_id or task\n"
+        "                    if not sid:\n"
+        "                        _atomic_write(resp_file, {'ok': False, 'action': act, 'error': 'Missing session_id.'})\n"
+        "                        continue\n"
+        "                    self.call_from_thread(self._on_session_selected, sid)\n"
+        "                    time.sleep(0.3)\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    snap.update({'ok': True, 'action': act, 'response': f'Switched to session {sid}.', 'tool_calls': []})\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act == 'fork':\n"
+        "                    self.call_from_thread(self.handle_submit, '/fork')\n"
+        "                    time.sleep(0.3)\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    snap.update({'ok': True, 'action': act, 'response': f\"Forked session to {snap.get('session_id')}.\", 'tool_calls': []})\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act in ('get_files', 'get_context', 'bg_status', 'get_diff'):\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    extra = {'ok': True, 'action': act, 'tool_calls': []}\n"
+        "                    if act == 'get_diff':\n"
+        "                        try:\n"
+        "                            import subprocess as _sp\n"
+        "                            wd_now = getattr(self, 'workdir', WORKDIR)\n"
+        "                            dp = _sp.run(['git', 'diff', '--stat'], cwd=wd_now, capture_output=True, text=True, timeout=8)\n"
+        "                            df = _sp.run(['git', 'diff'], cwd=wd_now, capture_output=True, text=True, timeout=8)\n"
+        "                            extra['diff_stat'] = (dp.stdout or '').strip()\n"
+        "                            extra['diff'] = (df.stdout or '')[:12000]\n"
+        "                            extra['response'] = extra['diff_stat'] or 'No unstaged git diff.'\n"
+        "                        except Exception as _ex:\n"
+        "                            extra['response'] = f'Diff check error: {_ex}'\n"
+        "                    elif act == 'get_files':\n"
+        "                        extra['response'] = ', '.join(snap.get('modified_files') or []) or 'No modified files recorded.'\n"
+        "                    elif act == 'get_context':\n"
+        "                        extra['response'] = f\"Context usage: {snap.get('context_pct', 0)}% ({snap.get('provider')}:{snap.get('model')})\"\n"
+        "                    else:\n"
+        "                        extra['response'] = f\"Subagents: {len(snap.get('active_subagents') or [])}\"\n"
+        "                    snap.update(extra)\n"
+        "                    _atomic_write(resp_file, snap)\n"
+        "                    continue\n"
+        "                if act in ('verify', 'test', 'review', 'map', 'git', 'browser', 'shots'):\n"
+        "                    slash_map = {\n"
+        "                        'verify': '/verify',\n"
+        "                        'test': '/test',\n"
+        "                        'review': '/review',\n"
+        "                        'map': '/map',\n"
+        "                        'git': '/git' + (f' {req_subcmd}' if req_subcmd else (f' {task}' if task else '')),\n"
+        "                        'browser': '/browser' + (f' {task}' if task else ''),\n"
+        "                        'shots': '/browser' + (f' {task}' if task else ''),\n"
+        "                    }\n"
+        "                    cmd_str = slash_map[act].strip()\n"
+        "                    prev_msgs = len(getattr(self, 'messages', []))\n"
+        "                    self.call_from_thread(self.handle_submit, cmd_str)\n"
+        "                    time.sleep(0.5)\n"
+        "                    cmd_deadline = time.time() + min(120, timeout_s)\n"
+        "                    while getattr(self, 'is_generating', False) and time.time() < cmd_deadline:\n"
+        "                        time.sleep(0.2)\n"
+        "                    msgs = list(getattr(self, 'messages', []))[prev_msgs:]\n"
+        "                    parts = [str(m.get('content', '')).strip() for m in msgs if m.get('role') == 'assistant' and str(m.get('content', '')).strip()]\n"
+        "                    snap = self._tui_state_snapshot()\n"
+        "                    snap.update({'ok': True, 'action': act, 'response': '\\n\\n'.join(parts).strip() or f'Executed {cmd_str} in CMDAI-CODE TUI.', 'tool_calls': []})\n"
         "                    _atomic_write(resp_file, snap)\n"
         "                    continue\n"
         "                if act == 'set_mode':\n"
@@ -1008,6 +1155,7 @@ def _send_ipc_turn(
     mode: str = "",
     decision_handler: Optional[Callable[[str, List[str], Dict[str, Any]], str]] = None,
     todo_handler: Optional[Callable[[List[Any]], None]] = None,
+    extra_payload: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Send a command or turn to an already-launched BridgedCMDAICodeTUI window via IPC."""
     import time
@@ -1030,19 +1178,18 @@ def _send_ipc_turn(
     ask_req_file = os.path.join(ipc_dir, "ask_req.json")
     decisions: List[Dict[str, Any]] = []
     last_todo_sig = ""
+    payload: Dict[str, Any] = {
+        "id": req_id,
+        "action": action,
+        "task": task,
+        "mode": mode,
+        "new_session": new_session,
+        "timeout": timeout,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
     with open(req_tmp, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "id": req_id,
-                "action": action,
-                "task": task,
-                "mode": mode,
-                "new_session": new_session,
-                "timeout": timeout,
-            },
-            f,
-            ensure_ascii=False,
-        )
+        json.dump(payload, f, ensure_ascii=False)
     os.replace(req_tmp, req_file)
 
     deadline = time.time() + max(10, int(timeout or 1800)) + 10
@@ -1180,6 +1327,11 @@ def send_to_cmdai_code(
     open_window: bool = True,
     decision_handler: Optional[Callable[[str, List[str], Dict[str, Any]], str]] = None,
     todo_handler: Optional[Callable[[List[Any]], None]] = None,
+    model: str = "",
+    provider: str = "",
+    thinking: str = "",
+    session_id: str = "",
+    subcommand: str = "",
 ) -> Dict[str, Any]:
     """Persistent MCP/subagent-style bridge to CMDAI-CODE.
 
@@ -1257,6 +1409,75 @@ def send_to_cmdai_code(
         if act in ("approve", "reject"):
             sess["pending_approval"] = False
         return {"ok": True, "action": act, "workdir": eff_workdir, "agent_mode": sess.get("agent_mode", "auto"), "response": msg_map[act]}
+
+    if act == "rules":
+        rules_path = os.path.join(eff_workdir, "AGENTS.md")
+        sub = (subcommand or "").strip().lower()
+        content_txt = (task or "").strip()
+        if sub in ("write", "set", "update") or (content_txt and sub != "read"):
+            try:
+                with open(rules_path, "w", encoding="utf-8") as rf:
+                    rf.write(content_txt + ("\n" if content_txt and not content_txt.endswith("\n") else ""))
+                return {"ok": True, "action": "rules", "workdir": eff_workdir, "path": rules_path, "response": f"Updated {rules_path}."}
+            except Exception as exc:
+                return {"ok": False, "action": "rules", "workdir": eff_workdir, "error": str(exc)}
+        if os.path.isfile(rules_path):
+            try:
+                with open(rules_path, "r", encoding="utf-8", errors="replace") as rf:
+                    txt = rf.read()
+                return {"ok": True, "action": "rules", "workdir": eff_workdir, "path": rules_path, "response": txt}
+            except Exception as exc:
+                return {"ok": False, "action": "rules", "workdir": eff_workdir, "error": str(exc)}
+        return {"ok": True, "action": "rules", "workdir": eff_workdir, "path": rules_path, "response": "(No AGENTS.md found in workdir.)"}
+
+    extra_ipc = {
+        "model": (model or "").strip(),
+        "provider": (provider or "").strip(),
+        "thinking": (thinking or "").strip().lower(),
+        "session_id": (session_id or "").strip(),
+        "subcommand": (subcommand or "").strip(),
+    }
+
+    if act in (
+        "set_model", "set_provider", "set_thinking",
+        "list_sessions", "switch_session", "new_session", "fork",
+        "get_diff", "get_files", "get_context", "bg_status",
+        "verify", "test", "review", "map", "git", "browser", "shots",
+    ):
+        bridge_dir = os.path.join(tempfile.gettempdir(), "cmdai_code_bridge")
+        os.makedirs(bridge_dir, exist_ok=True)
+        log_path = os.path.join(bridge_dir, f"sess_{abs(hash(norm_wd)) & 0xFFFFFFFF:08x}.log")
+        if open_window and not _live_ipc() and act not in ("get_diff", "list_sessions"):
+            _ensure_monitor_window(eff_workdir, log_path)
+        live = _live_ipc()
+        if live:
+            r = _send_ipc_turn(
+                live[0],
+                live[1],
+                task=(task or "").strip(),
+                action=act,
+                mode=mode_clean,
+                timeout=timeout,
+                decision_handler=decision_handler,
+                extra_payload=extra_ipc,
+            )
+            if r is not None:
+                r.setdefault("action", act)
+                r.setdefault("workdir", eff_workdir)
+                return r
+        if act == "get_diff":
+            try:
+                dp = subprocess.run(["git", "diff", "--stat"], cwd=eff_workdir, capture_output=True, text=True, timeout=8)
+                df = subprocess.run(["git", "diff"], cwd=eff_workdir, capture_output=True, text=True, timeout=8)
+                stat_s = (dp.stdout or "").strip()
+                diff_s = (df.stdout or "")[:12000]
+                return {"ok": True, "action": "get_diff", "workdir": eff_workdir, "diff_stat": stat_s, "diff": diff_s, "response": stat_s or "No unstaged git diff."}
+            except Exception as exc:
+                return {"ok": False, "action": "get_diff", "workdir": eff_workdir, "error": str(exc)}
+        if act == "list_sessions":
+            st = get_cmdai_code_status()
+            return {"ok": True, "action": "list_sessions", "workdir": eff_workdir, "sessions": st.get("recent_sessions", []), "response": f"Found {len(st.get('recent_sessions', []))} recent sessions."}
+        return {"ok": False, "action": act, "workdir": eff_workdir, "error": f"CMDAI-CODE TUI window not active for action '{act}'."}
 
     if act == "status":
         st = get_cmdai_code_status()

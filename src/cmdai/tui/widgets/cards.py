@@ -6,7 +6,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -22,399 +22,23 @@ from ...agent.render import (
     render_edit_diff_opencode,
     render_edit_diff_side_by_side,
     render_tool_header,
+    strip_internal_markup,
 )
 from ...core.capabilities import clean_model_name
+from ...core.live_code import canonical_tool_name as _canonical_tool_name
 
 from .helpers import get_lexer_for_path, is_api_error_message, copy_text_to_clipboard, subprocess_run_copy
 
-class _ActionStatic(Static):
-    """Static control that never starts a Textual selection on click."""
-    allow_select = False
-
-
-class UserMessageCard(Vertical):
-    """User message card with in-card label and prompt text (Swift style). Click opens copy/revert/delete."""
-
-    DEFAULT_CSS = """
-    UserMessageCard {
-        width: 100%;
-        height: auto;
-    }
-    UserMessageCard:hover {
-        border: round #388bfd;
-        background: #161b22;
-    }
-    """
-
-    def __init__(self, prompt: str = "", turn_id: int = -1, label: str = "user · actions", time_str: str = "", timestamp: Optional[float] = None, **kwargs):
-        classes = kwargs.pop("classes", "")
-        classes = f"user-card {classes}".strip()
-        super().__init__(classes=classes, **kwargs)
-        self.prompt = prompt
-        self.turn_id = turn_id
-        if timestamp is not None:
-            self.timestamp = float(timestamp)
-            self.time_str = time_str or time.strftime("%H:%M", time.localtime(self.timestamp))
-        else:
-            self.timestamp = None
-            self.time_str = str(time_str or "")
-        if "·" in label:
-            p1, p2 = label.split("·", 1)
-            hdr = f"[bold #58a6ff]{p1.strip()}[/] [dim #6e7681]· {p2.strip()}[/]"
-        else:
-            hdr = f"[bold #58a6ff]{label.strip()}[/]"
-        self._header = _ActionStatic(hdr, classes="card-label")
-        self._body = Static(Text(prompt, style="white"), classes="card-body")
-
-    def compose(self):
-        yield self._header
-        yield self._body
-
-    def update_content(self, text: str) -> None:
-        self.prompt = text
-        self._body.update(Text(text, style="white"))
-
-    def set_prompt(self, prompt: str) -> None:
-        self.update_content(prompt)
-
-    def on_click(self, event: events.Click) -> None:
-        try:
-            if self.turn_id < 0:
-                return
-            app = getattr(self, "app", None)
-            if app and hasattr(app, "show_user_actions"):
-                app.show_user_actions(self.turn_id)
-        except Exception:
-            pass
-
-
-class LoadingBlock(Vertical):
-    """Model loading block with ⌬ / ✻ glyph and braille animation before thinking starts."""
-
-    DEFAULT_CSS = """
-    LoadingBlock {
-        width: 100%;
-        height: auto;
-        margin: 0;
-    }
-    """
-
-    SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
-    def __init__(self, message: str = "Loading model…", **kwargs):
-        super().__init__(classes="loading-block", **kwargs)
-        self.message = message
-        self.start_time = time.time()
-        self.elapsed: float = 0.0
-        self.is_finished: bool = False
-        self._timer = None
-        self.header_widget = Static("", classes="loading-header")
-
-    def compose(self):
-        yield self.header_widget
-
-    def on_mount(self) -> None:
-        self.update_header(live=True)
-        self._timer = self.set_interval(0.08, self.tick)
-
-    def tick(self) -> None:
-        if not self.is_finished:
-            self.elapsed = time.time() - self.start_time
-            self.update_header(live=True)
-
-    def finish(self, elapsed: Optional[float] = None) -> None:
-        self.is_finished = True
-        if self._timer:
-            self._timer.stop()
-            self._timer = None
-        if elapsed is not None and elapsed > 0:
-            self.elapsed = elapsed
-        else:
-            self.elapsed = time.time() - self.start_time
-        self.update_header(live=False)
-
-    def update_header(self, live: bool = False) -> None:
-        t = Text()
-        if live:
-            glyph = ["⌬", "✻"][int(self.elapsed / 0.35) % 2]
-            t.append(f"{glyph}  ", style="bold #58a6ff")
-            t.append(self.message, style="#8b949e")
-            t.append(f"  {self.elapsed:.1f}s", style="dim #8b949e")
-        else:
-            t.append("⌬  ", style="#8b949e")
-            t.append(f"Loaded model in {self.elapsed:.1f}s", style="#8b949e")
-        self.header_widget.update(t)
-
-
-class LiveToolIndicator(Vertical):
-    """Live tool indicator while a tool is being generated/streamed.
-    Expandable on click to stream live tool content / arguments in real time."""
-
-    DEFAULT_CSS = """
-    LiveToolIndicator {
-        width: 100%;
-        height: auto;
-        margin: 0 0 1 0;
-        display: none;
-    }
-    LiveToolIndicator .live-tool-details {
-        width: 100%;
-        height: auto;
-        padding: 1 2;
-        margin-top: 1;
-        margin-bottom: 1;
-        background: #0d1117;
-        overflow-x: hidden;
-        text-wrap: nowrap;
-        text-overflow: clip;
-        display: none;
-    }
-    """
-
-    DOT_SPINNERS = ["●", "●", "○", "○"]
-
-    def __init__(self, **kwargs):
-        super().__init__(classes="live-tool-indicator", **kwargs)
-        self.tool_name: str = ""
-        self.target: str = ""
-        self.live_text: str = ""
-        self.is_expanded: bool = False
-        self._spinner_idx: int = 0
-        self.header_widget = Static("", classes="tool-header")
-        self.details_widget = Static("", classes="live-tool-details")
-        self._target_code: str = ""
-        self._displayed_code: str = ""
-        self._typewriter_timer = None
-        self.start_time: Optional[float] = None
-
-    def compose(self):
-        yield self.header_widget
-        yield self.details_widget
-
-    def _extract_code(self, raw: str) -> str:
-        code_to_show = raw.strip()
-        if code_to_show.startswith(("{", "[")) and any(k.lower() in code_to_show.lower() for k in ('"content"', '"code"', '"new"', '"new_content"', '"codecontent"', '"replacementcontent"')):
-            import re
-            m = re.search(r'"(?:CodeContent|code_content|content|code|new|new_content|replacementContent|replacement_content)"\s*:\s*"((?:\\.|[^"\\])*)"?', code_to_show)
-            if m:
-                code_to_show = m.group(1).replace('\\n', '\n').replace('\\t', '    ').replace('\\"', '"').replace('\\\\', '\\')
-        return code_to_show
-
-    def _typewriter_tick(self) -> None:
-        target_len = len(self._target_code)
-        disp_len = len(self._displayed_code)
-        if disp_len < target_len:
-            remaining = target_len - disp_len
-            if remaining > 1000:
-                step = max(30, remaining // 8)
-            elif remaining > 300:
-                step = max(12, remaining // 6)
-            elif remaining > 50:
-                step = max(4, remaining // 4)
-            else:
-                step = min(remaining, 3)
-            self._displayed_code = self._target_code[:disp_len + step]
-            if self.is_expanded:
-                self._render_details(self._displayed_code)
-        else:
-            if self._typewriter_timer is not None:
-                try:
-                    self._typewriter_timer.stop()
-                except Exception:
-                    pass
-                self._typewriter_timer = None
-
-    def update_state(self, tool_name: str, target: str = "", live_text: str = "", spinner_idx: int = 0) -> None:
-        if self.start_time is None:
-            self.start_time = time.time()
-        self.tool_name = tool_name
-        if not target and live_text:
-            import re
-            KEY_PAT = r'(?:\\?"?(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|dest|destination|file|path|cmd|command|commandLine|command_line|url|query)\\?"?)'
-            m = re.search(KEY_PAT + r'\s*[:=]\s*(?:\\?["\']([^"\'\r\n}>]+)(?:\\?["\'])?|([^"\'\s,}>]+))', live_text, flags=re.IGNORECASE)
-            if not m:
-                m = re.search(r'<(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|file|path|dest)>([^<>\r\n]+)', live_text, flags=re.IGNORECASE)
-            if m:
-                raw_tgt = m.group(1) or (m.group(2) if len(m.groups()) > 1 else "")
-                target = raw_tgt.replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
-            elif tool_name.lower() in ("write", "edit", "read"):
-                first_line = live_text.strip().splitlines()[0].strip() if live_text.strip() else ""
-                if ("." in first_line or "/" in first_line or "\\" in first_line) and len(first_line) < 100:
-                    if not any(k in first_line for k in ("(", ")", ";", "=", "{", "}", "[", "]", ":", "<", ">", '"', "'", "import", "def", "class", "from", "//", "/*", "print", "console", "return", "function", "var", "let", "const")):
-                        target = first_line
-                elif "<!doctype html" in live_text.lower() or "<html" in live_text.lower():
-                    target = "index.html"
-
-        if target and tool_name.lower() in ("write", "edit", "read"):
-            try:
-                import os
-                app = getattr(self, "app", None)
-                wdir = getattr(app, "workdir", "") if app else ""
-                if wdir and not os.path.isabs(target):
-                    target = os.path.normpath(os.path.join(wdir, target))
-            except Exception:
-                pass
-
-        # Never use (in folder) fallback
-        if target and target.startswith("(in "):
-            target = ""
-        self.target = target
-        if live_text:
-            self.live_text = live_text
-            self._target_code = self._extract_code(live_text)
-            if not self._displayed_code:
-                self._displayed_code = ""
-            if self._typewriter_timer is None and self.is_expanded:
-                try:
-                    self._typewriter_timer = self.set_interval(0.025, self._typewriter_tick)
-                except Exception:
-                    pass
-        self._spinner_idx = spinner_idx
-
-        # Auto-expand expandable tools (write, edit) while generating; terminal stays collapsed
-        if tool_name.lower() in ("write", "edit"):
-            self.is_expanded = True
-            self.details_widget.styles.display = "block"
-            if self._typewriter_timer is None and self.live_text:
-                try:
-                    self._typewriter_timer = self.set_interval(0.025, self._typewriter_tick)
-                except Exception:
-                    pass
-        else:
-            self.is_expanded = False
-            self.details_widget.styles.display = "none"
-
-        self._update_display(update_details=True)
-
-    def set_spinner_idx(self, idx: int) -> None:
-        self._spinner_idx = idx
-        self._update_display(update_details=False)
-
-    def _update_display(self, update_details: bool = True) -> None:
-        if not self.tool_name or (self.tool_name.lower() in ("write", "edit", "read") and not self.target):
-            self.styles.display = "none"
-            return
-        self.styles.display = "block"
-        frame = self.DOT_SPINNERS[self._spinner_idx % len(self.DOT_SPINNERS)]
-        from ...agent.render import render_tool_header
-        elapsed_s = (time.time() - self.start_time) if self.start_time else None
-        t = render_tool_header(
-            self.tool_name,
-            self.target,
-            is_expanded=self.is_expanded,
-            is_running=True,
-            spinner_frame=frame,
-            elapsed_s=elapsed_s,
-        )
-        try:
-            self.header_widget.update(t)
-        except Exception:
-            pass
-        if update_details and self.is_expanded:
-            self._render_details(self._displayed_code if self._displayed_code else self._target_code)
-
-    def _render_details(self, code_to_show: Optional[str] = None) -> None:
-        if code_to_show is None:
-            code_to_show = self._displayed_code if self._displayed_code else self._target_code
-        if not code_to_show and self.live_text:
-            code_to_show = self._extract_code(self.live_text)
-        if not code_to_show:
-            txt = Text(no_wrap=True)
-            txt.append("  (generating...)\n", style="dim #8b949e")
-            try:
-                self.details_widget.update(txt)
-            except Exception:
-                pass
-            return
-
-        lexer = get_lexer_for_path(self.target)
-        try:
-            from rich.syntax import Syntax
-            syntax = Syntax(
-                code_to_show,
-                lexer,
-                theme="github-dark",
-                line_numbers=True,
-                word_wrap=False,
-                indent_guides=True,
-            )
-            self.details_widget.update(syntax)
-        except Exception:
-            lines = code_to_show.splitlines()
-            txt = Text(no_wrap=True)
-            for idx, line in enumerate(lines, 1):
-                clean_l = str(line).replace("\t", "    ")
-                txt.append(f"  {idx:>4}    ", style="#484f58")
-                txt.append(f"{clean_l}\n", style="#e6edf3")
-            try:
-                self.details_widget.update(txt)
-            except Exception:
-                pass
-
-    def on_click(self, event: events.Click) -> None:
-        # A subagent still being announced has no block yet: open the newest
-        # subagent block, so the window can be entered from the very start.
-        if (self.tool_name or "").lower() in ("subagent", "spawn_subagent", "task"):
-            try:
-                card = next((a for a in self.ancestors if isinstance(a, AssistantTurnCard)), None)
-                blocks = list(getattr(card, "tool_blocks", []) or []) if card else []
-                cand = next((b for b in reversed(blocks)
-                             if getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task")), None)
-                opener = getattr(self.app, "_open_subagent_chat", None)
-                if cand is not None and callable(opener):
-                    opener(cand)
-                else:
-                    self.app.notify("Subagent is starting — please wait a moment.", title="Subagent", timeout=2.0)
-            except Exception:
-                pass
-            return
-        tl_clean = (self.tool_name or "").lower().strip().replace("-", "").replace("_", "").replace(" ", "")
-        if tl_clean in (
-            "web", "webfetch", "fetch", "searchweb", "websearch", "read", "scratch", "todo",
-            "glob", "search", "grep", "googlesearch", "bravesearch",
-            "ask", "memory", "screenshot", "vision", "models", "agentnote",
-            "cmdaicode", "codeagent",
-        ):
-            return
-        if not self._target_code:
-            return
-        self.is_expanded = not self.is_expanded
-        self.details_widget.styles.display = "block" if self.is_expanded else "none"
-        if self.is_expanded and self._typewriter_timer is None and self._displayed_code != self._target_code:
-            try:
-                self._typewriter_timer = self.set_interval(0.025, self._typewriter_tick)
-            except Exception:
-                pass
-        self._update_display(update_details=True)
-
-    def clear(self) -> None:
-        if self._typewriter_timer is not None:
-            try:
-                self._typewriter_timer.stop()
-            except Exception:
-                pass
-            self._typewriter_timer = None
-        self.tool_name = ""
-        self.target = ""
-        self.live_text = ""
-        self._target_code = ""
-        self._displayed_code = ""
-        self.is_expanded = False
-        self.start_time = None
-        try:
-            self.styles.display = "none"
-            self.header_widget.update("")
-            self.details_widget.update("")
-            self.details_widget.styles.display = "none"
-        except Exception:
-            pass
-
+from .user_card import _ActionStatic, UserMessageCard, ClickableMessage
+from .thinking_block import LoadingBlock, ThinkingBlock
+from .live_tool import LiveToolIndicator
+from .todo_bar import TodoPreviewBar
 
 class AssistantTurnCard(Vertical):
     """Unified assistant turn card containing model header, loading block, thinking block,
     tool blocks, markdown response, and completion footer (Swift style)."""
 
-    SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    SPINNERS = ["⌬", "✻"]
     DOT_SPINNERS = ["●", "●", "○", "○"]
 
     DEFAULT_CSS = """
@@ -431,6 +55,7 @@ class AssistantTurnCard(Vertical):
         self.model_name = model_name
         self.raw_text = initial_text
         self.turn_id = turn_id
+        self.has_error = False
         if has_thinking is None:
             try:
                 from ...core.capabilities import get_model_capability
@@ -480,9 +105,14 @@ class AssistantTurnCard(Vertical):
         self.generating_tool_target: str = ""
         self.current_live_tool_text: str = ""
         self.tool_blocks: List[ToolBlock] = []
+        # Live code captured per (tool, target) so the final Write/Edit card can
+        # still show what the model was writing after the worker hides the live
+        # indicator before executing the call.
+        self._live_tool_codes: Dict[Tuple[str, str], str] = {}
         self._pending_mounts: List[Any] = []
         self._last_finalized_text: str = ""
         self._keep_generating_on_mount: bool = False
+        self._deferred_finish: Optional[Tuple[float, int, float, int, int]] = None
 
         self._spinner_idx = 0
         self._spinner_timer = None
@@ -550,6 +180,7 @@ class AssistantTurnCard(Vertical):
             self._spinner_timer = None
 
     def set_generating_tool(self, tool_name: str, target: str = "", live_text: str = "") -> None:
+        tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
@@ -578,20 +209,126 @@ class AssistantTurnCard(Vertical):
                     target = os.path.normpath(os.path.join(wdir, target))
             except Exception:
                 pass
+        prev_name = str(getattr(self, "generating_tool_name", "") or "").strip()
+        prev_target = str(getattr(self, "generating_tool_target", "") or "").strip()
+        if (
+            prev_name
+            and prev_target
+            and not prev_target.startswith("(")
+            and (
+                prev_name.lower() != tool_name.lower()
+                or (target and prev_target.lower() != target.lower())
+            )
+        ):
+            self.add_tool(prev_name, prev_target, allow_concurrent=True)
         if getattr(self, "_tool_generation_start", None) is None:
             self._tool_generation_start = time.time()
         self.generating_tool_name = tool_name
         self.generating_tool_target = target
         if hasattr(self.live_tool_widget, "update_state"):
             self.live_tool_widget.update_state(tool_name, target, live_text, self._spinner_idx)
+        if tool_name.lower() in ("write", "edit"):
+            code = getattr(self.live_tool_widget, "_target_code", "") or live_text
+            self._store_live_code(tool_name, target, code)
         self._update_live_tool_widget()
 
     def clear_generating_tool(self) -> None:
         self.generating_tool_name = ""
         self.generating_tool_target = ""
         self.current_live_tool_text = ""
+        # Keep _tool_generation_start: the worker hides the live indicator
+        # before it executes the call, and add_tool() still needs the moment the
+        # model began writing so the finished card does not show only execution
+        # time ("0.2s for 354 lines"). add_tool() consumes and clears it.
         if hasattr(self.live_tool_widget, "clear"):
             self.live_tool_widget.clear()
+
+    @staticmethod
+    def _live_code_key(tool_name: str, target: str = "") -> Tuple[str, str]:
+        return (
+            str(tool_name or "").lower().strip(),
+            str(target or "").strip().lower(),
+        )
+
+    def _store_live_code(self, tool_name: str, target: str, code: str) -> None:
+        text = str(code or "")
+        if not text:
+            return
+        # Never cache the placeholder; it must not beat the real body when the
+        # final card is built.
+        if text.strip().lower().startswith(("(writing", "(streaming")):
+            return
+        try:
+            self._live_tool_codes[self._live_code_key(tool_name, target)] = text
+            if not str(target or "").strip():
+                self._live_tool_codes[(str(tool_name or "").lower().strip(), "")] = text
+        except Exception:
+            pass
+
+    def preload_tool_code(self, tool_name: str, target: str = "", code: str = "") -> None:
+        """Store the parsed write/edit body before the tool card is created.
+
+        Native providers often deliver the whole tool call only at the end, so
+        the live indicator never receives the code. The worker calls this right
+        before execute_tool(), and add_tool() then seeds the final card. If the
+        card already exists (dedup or a provider event), update it in place.
+        """
+        name = _canonical_tool_name(str(tool_name or "").strip()).lower()
+        if name not in ("write", "edit"):
+            return
+        if target and not os.path.isabs(str(target)):
+            try:
+                app = getattr(self, "app", None)
+                wdir = getattr(app, "workdir", "") if app else ""
+                if wdir:
+                    target = os.path.normpath(os.path.join(wdir, str(target)))
+            except Exception:
+                pass
+        text = str(code or "")
+        if not text:
+            return
+        self._store_live_code(name, str(target or ""), text)
+
+        # If add_tool() already created the card, fill it now instead of
+        # leaving an expanded row with no code.
+        try:
+            target_norm = str(target or "").split(" (")[0].strip().lower()
+            for block in list(self.flow_container.query(ToolBlock)) or list(self.tool_blocks):
+                if not getattr(block, "tool_running", False):
+                    continue
+                if (getattr(block, "tool_name", "") or "").lower().strip() != name:
+                    continue
+                block_tgt = str(getattr(block, "target", "") or "").split(" (")[0].strip().lower()
+                if target_norm and block_tgt and block_tgt != target_norm:
+                    continue
+                block.seed_details(text)
+                if name == "write":
+                    block.set_expanded(True)
+                    block.auto_expanded = True
+        except Exception:
+            pass
+
+        if (getattr(self, "generating_tool_name", "") or "").lower().strip() == name:
+            try:
+                self.live_tool_widget.update_state(name, target, text, self._spinner_idx)
+            except Exception:
+                pass
+
+    def _take_live_code(self, tool_name: str, target: str = "") -> str:
+        """Take the code captured for this tool/target, falling back by tool."""
+        key = self._live_code_key(tool_name, target)
+        try:
+            code = self._live_tool_codes.pop(key, "")
+            if not code:
+                code = self._live_tool_codes.pop((key[0], ""), "")
+            if not code:
+                for cand in list(self._live_tool_codes.keys()):
+                    if cand[0] == key[0]:
+                        code = self._live_tool_codes.pop(cand)
+                        break
+            return code
+        except Exception:
+            return ""
 
     def _update_live_tool_widget(self) -> None:
         if not getattr(self, "generating_tool_name", ""):
@@ -609,8 +346,10 @@ class AssistantTurnCard(Vertical):
     def update_header(self) -> None:
         model_display = clean_model_name(self.model_name).lstrip("⌬").strip()
         t = Text()
-        t.append("⌬  ", style="bold #58a6ff")
-        t.append(model_display, style="bold #e6edf3")
+        glyph_style = "bold #f85149" if getattr(self, "has_error", False) else "bold #58a6ff"
+        name_style = "bold #f85149" if getattr(self, "has_error", False) else "bold #e6edf3"
+        t.append("⌬  ", style=glyph_style)
+        t.append(model_display, style=name_style)
         t.justify = "center"
         self.header_widget.update(t)
 
@@ -640,6 +379,12 @@ class AssistantTurnCard(Vertical):
             target_container = self.flow_container if use_flow else self.thinking_container
             target_container.styles.display = "block"
             blk = self.thinking_block
+            # Live thinking is expanded so the reasoning is visible token by
+            # token; finish() collapses it again unless the user toggled it.
+            try:
+                blk.set_expanded(True)
+            except Exception:
+                pass
             if self.is_mounted and target_container.is_mounted:
                 target_container.mount(blk)
             else:
@@ -673,29 +418,55 @@ class AssistantTurnCard(Vertical):
                 self.thinking_block._update_body()
 
     def finish_thinking(self) -> None:
-        if self.thinking_block:
-            if not self.thinking_block.thinking_text.strip():
+        block = self.thinking_block
+        if block:
+            try:
+                elapsed = max(0.0, time.time() - float(getattr(block, "start_time", 0.0) or 0.0))
+            except Exception:
+                elapsed = 0.0
+            elapsed = max(elapsed, float(getattr(block, "elapsed", 0.0) or 0.0))
+            if not block.thinking_text.strip() and elapsed < 0.2:
+                # A block that never rendered anything is noise.
                 try:
-                    self.thinking_block.remove()
+                    block.remove()
                 except Exception:
                     pass
             else:
-                self.thinking_block.finish()
+                # Keep the visible Thinking header even when the provider did
+                # not expose the reasoning text. Removing it here made it look
+                # like the Write tool deleted the block above it.
+                block.finish()
             self.thinking_block = None
 
 
-    def add_tool(self, tool_name: str, target: str) -> ToolBlock:
+    def add_tool(
+        self,
+        tool_name: str,
+        target: str,
+        started_at: Optional[float] = None,
+        allow_concurrent: bool = False,
+    ) -> ToolBlock:
+        tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
         self.flow_container.styles.display = "block"
         was_live_expanded = bool(getattr(self.live_tool_widget, "is_expanded", False))
+        was_live_user_toggled = bool(getattr(self.live_tool_widget, "_user_toggled", False))
         live_code = (
             getattr(self.live_tool_widget, "_displayed_code", "")
             or getattr(self.live_tool_widget, "_target_code", "")
             or getattr(self.live_tool_widget, "live_text", "")
         )
         gen_start = getattr(self, "_tool_generation_start", None)
+        # Native tool calls may arrive without incremental progress, and the
+        # worker hides the live indicator before executing them. In that case
+        # the start of the model step is the closest truthful generation time.
+        if gen_start is None and started_at:
+            try:
+                gen_start = float(started_at)
+            except Exception:
+                gen_start = None
         if not target and getattr(self, "generating_tool_target", "") and not self.generating_tool_target.startswith("("):
             target = self.generating_tool_target
         if target and target.startswith("(in "):
@@ -713,31 +484,47 @@ class AssistantTurnCard(Vertical):
         self._tool_generation_start = None
 
         # Finish any previous lingering read/write/inspect tools so they don't spin forever
-        for b in (self.flow_container.query(ToolBlock) or self.tool_blocks):
-            if getattr(b, "tool_running", False):
-                b_name = (getattr(b, "tool_name", "") or "").lower()
-                if getattr(b, "is_backgrounded", False) or "background" in str(getattr(b, "target", "")).lower():
-                    continue
-                if getattr(b, "subagent_role", "") or b_name in ("subagent", "task"):
-                    continue
-                if b_name in ("read", "file_read", "web", "fetch", "webfetch", "ls", "grep", "search", "glob") or b_name == tool_name.lower():
-                    b.finish({"result": "completed"})
+        if not allow_concurrent:
+            for b in (self.flow_container.query(ToolBlock) or self.tool_blocks):
+                if getattr(b, "tool_running", False):
+                    b_name = (getattr(b, "tool_name", "") or "").lower()
+                    if getattr(b, "is_backgrounded", False) or "background" in str(getattr(b, "target", "")).lower():
+                        continue
+                    if getattr(b, "subagent_role", "") or b_name in ("subagent", "task"):
+                        continue
+                    # Don't close a different target (or the exact matching target we are about to deduplicate)
+                    b_tgt = str(getattr(b, "target", "")).split(" (")[0].strip().lower()
+                    cur_tgt = str(target or "").split(" (")[0].strip().lower()
+                    if b_name == tool_name.lower() and b_tgt and cur_tgt:
+                        continue
+                    if b_name in ("read", "file_read", "web", "fetch", "webfetch", "ls", "grep", "search", "glob") or b_name == tool_name.lower():
+                        b.finish({"result": "completed"})
 
-        # Deduplicate consecutive identical tool blocks for the same target while still running
+        # Deduplicate matching running tool blocks for the same target
         all_blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
         if all_blocks and target:
-            last_b = all_blocks[-1]
-            if (
-                (getattr(last_b, "tool_name", "") or "").lower() == tool_name.lower()
-                and getattr(last_b, "tool_running", False)
-            ):
-                last_tgt = str(getattr(last_b, "target", "")).split(" (")[0].strip()
-                clean_tgt = str(target).split(" (")[0].strip()
-                if last_tgt and last_tgt == clean_tgt:
-                    # Update existing block rather than creating duplicate row
-                    if gen_start is not None and getattr(last_b, "start_time", None):
-                        last_b.start_time = min(last_b.start_time, gen_start)
-                    return last_b
+            clean_tgt = str(target).split(" (")[0].strip()
+            for last_b in reversed(all_blocks[-8:]):
+                if (
+                    (getattr(last_b, "tool_name", "") or "").lower() == tool_name.lower()
+                    and getattr(last_b, "tool_running", False)
+                ):
+                    last_tgt = str(getattr(last_b, "target", "")).split(" (")[0].strip()
+                    if last_tgt and last_tgt == clean_tgt:
+                        # Update existing block rather than creating duplicate row.
+                        # Preloaded code from the parsed arguments is authoritative
+                        # (full body), so prefer it over the possibly capped live tail.
+                        code = self._take_live_code(last_b.tool_name, last_b.target) or live_code
+                        block_name_l = (getattr(last_b, "tool_name", "") or "").lower().strip()
+                        if code:
+                            last_b.seed_details(code)
+                        if block_name_l == "write":
+                            last_b.auto_expanded = True
+                            if not getattr(last_b, "_user_toggled", False):
+                                last_b.set_expanded(True)
+                        if gen_start is not None and getattr(last_b, "start_time", None):
+                            last_b.start_time = min(last_b.start_time, gen_start)
+                        return last_b
 
         # Clean up any dummy placeholder blocks of the same tool (e.g. premature or duplicate)
         for b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
@@ -757,11 +544,38 @@ class AssistantTurnCard(Vertical):
         block = ToolBlock(tool_name, clean_initial_target)
         if gen_start is not None:
             block.start_time = gen_start
-        if block.tool_name.lower() in ("write", "edit"):
-            block.set_expanded(True)
+        block_name = block.tool_name.lower()
+        if block_name in ("write", "edit"):
+            # Preloaded code from the parsed arguments wins over the live tail:
+            # providers that send the whole call at the end never streamed the
+            # body, and the cached value is the complete file.
+            cached_code = self._take_live_code(block_name, block.target)
+            if cached_code:
+                live_code = cached_code
+        if block_name == "write":
+            block.auto_expanded = True
+            if was_live_user_toggled and not was_live_expanded:
+                block._user_toggled = True
+                block.set_expanded(False)
+            else:
+                block.set_expanded(True)
             if live_code:
                 block.seed_details(live_code)
-        elif was_live_expanded and block.tool_name.lower() not in ("terminal", "command", "bash", "cmd", "sh", "run_command"):
+            else:
+                block.seed_details("(writing…)")
+        elif block_name == "edit":
+            # Edit is not a live-view tool: stay collapsed, but keep the code
+            # available if the user clicks it open.
+            block.set_expanded(False)
+            block.auto_expanded = False
+            if live_code:
+                block.seed_details(live_code)
+        elif block_name in block.AUTO_EXPAND_TOOLS:
+            block.set_expanded(True)
+            block.auto_expanded = True
+            if live_code:
+                block.seed_details(live_code)
+        elif was_live_expanded and block_name not in ("terminal", "command", "bash", "cmd", "sh", "run_command"):
             block.set_expanded(True)
         else:
             block.set_expanded(False)
@@ -839,7 +653,7 @@ class AssistantTurnCard(Vertical):
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
 
-        name = str(tool_name or "tool")
+        name = _canonical_tool_name(str(tool_name or "tool"))
         if name.lower() in ("shell", "bash", "terminal", "sh", "cmd", "run_command", "exec", "powershell", "pwsh", "execute_command", "run_shell_command", "shell_command"):
             name = "command"
         phase = str(phase or "running")
@@ -942,7 +756,7 @@ class AssistantTurnCard(Vertical):
             return
 
         blocks = [b for b in self.flow_container.query(ToolBlock) or self.tool_blocks
-                  if getattr(b, "tool_name", None) == name]
+                  if (getattr(b, "tool_name", "") or "").lower() == name.lower()]
         block = None
         first_line_d = detail.splitlines()[0].strip().lower() if detail.strip() else ""
         if first_line_d:
@@ -961,13 +775,17 @@ class AssistantTurnCard(Vertical):
             if running_candidates:
                 block = running_candidates[-1]
         if block is None:
+            gen_tgt = str(getattr(self, "generating_tool_target", "") or "").strip()
             self.clear_generating_tool()
             first_l = detail.splitlines()[0].strip() if detail.strip() else ""
-            if not first_l or first_l.lower() in ("done", "ok", "placeholder"):
+            fallback_tgt = (
+                first_l
+                if (first_l and first_l.lower() not in ("done", "ok", "placeholder"))
+                else gen_tgt
+            )
+            if not fallback_tgt and phase == "done" and name.lower() not in ("write", "edit", "command", "read", "delete"):
                 return
-            # An outcome with no start: still worth showing, or a failure would
-            # be the only thing anyone ever sees.
-            block = self.add_tool(name, first_l)
+            block = self.add_tool(name, fallback_tgt or name)
 
         try:
             if phase == "done" and not is_execute:
@@ -1146,10 +964,21 @@ class AssistantTurnCard(Vertical):
                     b.append_summary_chunk(chunk)
                 break
 
-    def finish_tool(self, result: Dict[str, Any]) -> None:
+    def add_shot_capture(self, cap: Dict[str, Any]) -> None:
+        blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
+        for b in reversed(blocks):
+            if getattr(b, "tool_running", False) and (getattr(b, "tool_name", "") or "").lower() in ("shots", "screenshot"):
+                b.add_live_capture(cap)
+                break
+
+    def finish_tool(self, result: Dict[str, Any], tool_name: str = "", target: str = "") -> None:
         self.clear_generating_tool()
         blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
-        want_sum = isinstance(result, dict) and "summary" in result
+        want_sum = (
+            isinstance(result, dict)
+            and "summary" in result
+            and not any(k in result for k in ("captures", "steps", "steps_count", "path", "url"))
+        )
         for b in reversed(blocks):
             if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False):
                 if want_sum and (getattr(b, "tool_name", "") or "").lower() not in ("summarizing", "summarize", "compact", "context_compact"):
@@ -1168,6 +997,9 @@ class AssistantTurnCard(Vertical):
                 non_bg = [b for b in blocks if not getattr(b, "is_backgrounded", False)]
                 if non_bg and getattr(non_bg[-1], "tool_running", False):
                     non_bg[-1].finish(result)
+                elif tool_name:
+                    blk = self.add_tool(tool_name, target)
+                    blk.finish(result)
 
         try:
             self.flow_container.refresh(layout=True)
@@ -1176,6 +1008,32 @@ class AssistantTurnCard(Vertical):
                 self.app.refresh()
         except Exception:
             pass
+
+    def note_tool_notice(self, tool_name: str, message: str, target: str = "") -> bool:
+        """Repaint the last matching tool card as a non-fatal notice.
+
+        Used when an API error arrives after the tool already closed (for
+        example an image the provider rejected). The error stays visible on the
+        tool row, but the turn keeps going.
+        """
+        name = str(tool_name or "").lower().strip()
+        blocks = [
+            b for b in (list(self.flow_container.query(ToolBlock)) or self.tool_blocks)
+            if (getattr(b, "tool_name", "") or "").lower().strip() == name
+        ]
+        if not blocks:
+            return False
+        blk = blocks[-1]
+        if target:
+            blk.target = str(target)
+        blk.finish({
+            "success": False,
+            "non_fatal": True,
+            "skipped": True,
+            "error": str(message or "Tool unavailable."),
+            "note": "Continuing without this tool.",
+        })
+        return True
 
     def finish_running_tools(self, default_result: Optional[Dict[str, Any]] = None) -> None:
         """Closes any orphaned or lingering tool blocks."""
@@ -1208,6 +1066,12 @@ class AssistantTurnCard(Vertical):
             self.thinking_block.finish()
         self.raw_text += chunk
         self._render_body(self.raw_text)
+        now = time.time()
+        if now - float(getattr(self, "_last_tok_bar_ts", 0.0) or 0.0) >= 0.25:
+            self._last_tok_bar_ts = now
+            app = getattr(self, "app", None)
+            if app and hasattr(app, "_update_bottom_token_bar"):
+                app._update_bottom_token_bar()
 
     def update_content(self, text: str) -> None:
         self.raw_text = text
@@ -1217,7 +1081,7 @@ class AssistantTurnCard(Vertical):
         """Update the text widget positioned above a currently-running server tool."""
         w = getattr(self, "_pre_tool_body_widget", None)
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if w is not None and text.strip():
             self._last_finalized_text = text.strip()
             try:
@@ -1231,25 +1095,14 @@ class AssistantTurnCard(Vertical):
 
     def update_last_body(self, text: str) -> None:
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
-        last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final:
-            clean_text = text.strip()
-            if clean_text == last_final:
-                return
-            if clean_text.startswith(last_final):
-                text = text[len(last_final):].lstrip("\r\n")
-                if not text.strip():
-                    return
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text.strip():
-            if self.current_body_widget is not None:
-                try:
-                    self.current_body_widget.styles.display = "none"
-                    self.current_body_widget.update("")
-                except Exception:
-                    pass
-            self.raw_text = ""
+            # Empty final text must not wipe a body that still holds streamed
+            # content; that was another way an answer disappeared after Done.
             return
+        # Render the complete final text. Stripping a prefix believed to be
+        # already finalized left only the last paragraph when the model repeated
+        # earlier text (common in orchestrator turns).
         self.update_content(text)
 
     def append_text_block(self, text: str) -> None:
@@ -1259,18 +1112,12 @@ class AssistantTurnCard(Vertical):
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             return
         last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final:
-            clean_text = text.strip()
-            if clean_text == last_final:
-                return
-            if clean_text.startswith(last_final):
-                text = text[len(last_final):].lstrip("\r\n")
-                if not text.strip():
-                    return
+        if last_final and text.strip() == last_final:
+            return
         self.flow_container.styles.display = "block"
         new_body = Static("", classes="card-body")
         self.current_body_widget = new_body
@@ -1316,6 +1163,13 @@ class AssistantTurnCard(Vertical):
         except Exception:
             new_body.update(Text(text, style="bold #f85149" if is_err else "white"))
 
+    def append_error_block(self, text: str) -> None:
+        """Append a red failure block (subagent/provider errors)."""
+        self.has_error = True
+        msg = str(text or "Subagent failed.").strip()
+        self.append_text_block(f"Error: {msg}")
+        self.update_header()
+
     def resume_turn(self) -> None:
         """Resumes the active card after a background task finishes so the model continues seamlessly."""
         self.is_generating = True
@@ -1338,40 +1192,23 @@ class AssistantTurnCard(Vertical):
                 self.footer_widget.update("")
             except Exception:
                 pass
-        if getattr(self, "raw_text", "").strip():
-            self._last_finalized_text = getattr(self, "raw_text", "").strip()
+        # Do not carry the previous turn's text into the next one. The old
+        # prefix-stripping used this value and could delete the next answer when
+        # the model repeated a sentence from the previous turn.
+        self._last_finalized_text = ""
+        self._pre_tool_body_widget = None
+        self._tool_generation_start = None
+        self._live_tool_codes = {}
         self.current_body_widget = None
         self.raw_text = ""
 
     def _render_body(self, text: str) -> None:
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             if self.current_body_widget is not None:
                 self.current_body_widget.update("")
             return
-
-        last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final:
-            clean_text = text.strip()
-            if clean_text == last_final:
-                if self.current_body_widget is not None:
-                    try:
-                        self.current_body_widget.styles.display = "none"
-                        self.current_body_widget.update("")
-                    except Exception:
-                        pass
-                return
-            if clean_text.startswith(last_final):
-                text = text[len(last_final):].lstrip("\r\n")
-                if not text.strip():
-                    if self.current_body_widget is not None:
-                        try:
-                            self.current_body_widget.styles.display = "none"
-                            self.current_body_widget.update("")
-                        except Exception:
-                            pass
-                    return
 
         self.flow_container.styles.display = "block"
 
@@ -1430,6 +1267,24 @@ class AssistantTurnCard(Vertical):
         tokens_in: int = 0,
         tokens_out: int = 0,
     ) -> None:
+        running_subs = [
+            b for b in (list(getattr(self, "tool_blocks", []) or []))
+            if (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            and getattr(b, "tool_running", False)
+        ]
+        if running_subs:
+            # The lead agent's model turn is over, but its subagents are still
+            # working. Do not print Done and do not kill their spinners.
+            self._deferred_finish = (elapsed, tokens, tok_s, tokens_in, tokens_out)
+            self.current_status = "waiting"
+            try:
+                self.footer_widget.styles.display = "block"
+                self.footer_widget.update(
+                    Text("⌬  Waiting for subagents…", style="bold #58a6ff")
+                )
+            except Exception:
+                pass
+            return
         self.is_generating = False
         self._stop_spinner()
         self.clear_generating_tool()
@@ -1449,6 +1304,24 @@ class AssistantTurnCard(Vertical):
         self.current_status = ""
         self.update_header()
         self.update_footer(tokens, tok_s, tokens_in=tokens_in, tokens_out=tokens_out)
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "_update_bottom_token_bar"):
+            app._update_bottom_token_bar()
+
+    def maybe_finish_after_subagent(self) -> None:
+        """Finish a deferred turn once its last running subagent is done."""
+        if not getattr(self, "_deferred_finish", None):
+            return
+        running = any(
+            (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            and getattr(b, "tool_running", False)
+            for b in (getattr(self, "tool_blocks", []) or [])
+        )
+        if running:
+            return
+        args = self._deferred_finish
+        self._deferred_finish = None
+        self.finish(*args)
 
     def update_footer(
         self,
@@ -1515,170 +1388,51 @@ class AssistantTurnCard(Vertical):
         self.footer_widget.update(t)
 
 
-class ClickableMessage(Vertical):
-    """Backwards-compatible wrapper delegating to UserMessageCard or AssistantTurnCard."""
-
-    def __init__(self, raw_text: str = "", is_user: bool = False, label: str = "", **kwargs):
-        super().__init__(**kwargs)
-        self.raw_text = raw_text
-        self.is_user = is_user
-        self.label_text = label
-        if is_user:
-            self._label_widget = Static("[bold #8b949e]user[/]", classes="card-label")
-            self._body_widget = Static(Text(raw_text, style="white"), classes="card-body")
-        else:
-            model_name = label or "Assistant"
-            self._label_widget = Static(model_name, classes="card-label") if label else None
-            self._body_widget = Static("", classes="card-body")
-
-    def compose(self):
-        if self._label_widget:
-            yield self._label_widget
-        yield self._body_widget
-
-    def on_mount(self) -> None:
-        if self.raw_text:
-            self.update_content(self.raw_text)
-
-    def update_content(self, text: str) -> None:
-        self.raw_text = text
-        if self.is_user:
-            self._body_widget.update(Text(text, style="white"))
-        else:
-            try:
-                self._body_widget.update(Markdown(text))
-            except Exception:
-                self._body_widget.update(Text(text, style="white"))
-
-
-class ThinkingBlock(Vertical):
-    """Thinking block with Swift-identical 2-phase animation, ⌬ / ✻ glyphs, and compact elapsed time."""
+class _ScreenshotTreeRow(Static):
+    """Single clickable screenshot row rendered under a multi-capture Screenshot card."""
 
     DEFAULT_CSS = """
-    ThinkingBlock {
+    _ScreenshotTreeRow {
         width: 100%;
-        height: auto;
-        margin: 0 0 1 0;
+        height: 1;
+        padding: 0;
+        text-wrap: nowrap;
+        overflow-x: hidden;
     }
     """
 
-    # The pair asked for, in all three places it appears: here, beside the model
-    # name in the input bar, and in /models. It was briefly Braille, to dodge the
-    # fact that both glyphs are East-Asian *ambiguous* width - rich lays them in
-    # one cell, this terminal draws them across two. The dodging was wrong: the
-    # smear came from the glyph's spare cell being overdrawn by *text*, so the
-    # fix is a gap of spaces after the glyph, not a different alphabet.
-    SPINNERS = ["⌬", "✻"]
-
-    def __init__(self, **kwargs):
-        super().__init__(classes="thinking-block", **kwargs)
-        self.thinking_text = ""
-        self.start_time = time.time()
-        self.elapsed: float = 0.0
-        self.is_finished: bool = False
-        self.is_expanded: bool = False
-        self._timer = None
-
-        self.header_widget = Static("", classes="thinking-header")
-        self.body_widget = Static("", classes="thinking-body")
-
-    def compose(self):
-        yield self.header_widget
-        yield self.body_widget
-
-    def on_mount(self) -> None:
-        if not self.is_finished:
-            self.update_header(live=True)
-            if self._timer is None:
-                self._timer = self.set_interval(0.1, self.tick)
-        else:
-            self.update_header(live=False)
-
-    def _update_body(self) -> None:
-        if not self.thinking_text.strip():
-            return
-        try:
-            self.body_widget.update(Markdown(self.thinking_text))
-        except Exception:
-            self.body_widget.update(Text(self.thinking_text, style="#8b949e"))
-
-    def append_chunk(self, chunk: str) -> None:
-        if self.is_finished:
-            return
-        self.thinking_text += chunk
-        self.elapsed = time.time() - self.start_time
-        self.update_header(live=True)
-        if self.is_expanded:
-            self._update_body()
-
-    def tick(self) -> None:
-        if self.is_finished:
-            if self._timer:
-                self._timer.stop()
-                self._timer = None
-            return
-        self.elapsed = time.time() - self.start_time
-        self.update_header(live=True)
-
-    def finish(self, elapsed: Optional[float] = None) -> None:
-        if self.is_finished:
-            return
-        self.is_finished = True
-        if self._timer:
-            self._timer.stop()
-            self._timer = None
-        if not self.thinking_text.strip():
-            self.styles.display = "none"
-            return
-        if elapsed is not None and elapsed > 0:
-            self.elapsed = elapsed
-        elif getattr(self, "elapsed", 0.0) <= 0.0:
-            self.elapsed = max(0.001, time.time() - self.start_time)
-        self.update_header(live=False)
-        self._update_body()
-
-    def update_header(self, live: bool = False) -> None:
-        if not live and not self.thinking_text.strip():
-            try:
-                self.header_widget.update("")
-            except Exception:
-                pass
-            return
-        t = Text()
-        if live:
-            glyph = self.SPINNERS[int(self.elapsed / 0.35) % len(self.SPINNERS)]
-            t.append(f"{glyph}  ", style="#58a6ff")
-            t.append("Thinking", style="#8b949e")
-            t.append(f"  {self.elapsed:.1f}s", style="dim #6e7681")
-        else:
-            # The star is a marker, not an emphasis. It was `bold #ffffff` while
-            # the words beside it were grey, so the one glyph on the line was the
-            # only thing on it lit up.
-            glyph = "✻" if self.is_expanded else "⌬"
-            t.append(f"{glyph}  ", style="#8b949e")
-            if self.elapsed > 0.0:
-                t.append(f"Thought for {max(0.1, self.elapsed):.1f}s", style="#8b949e")
-            else:
-                t.append("Thought", style="#8b949e")
-
-        try:
-            self.header_widget.update(t)
-        except Exception:
-            pass
-
-    def set_expanded(self, expanded: bool) -> None:
-        self.is_expanded = expanded
-        self.update_header(live=not self.is_finished)
-        if expanded:
-            self._update_body()
-        self.body_widget.styles.display = "block" if expanded else "none"
+    def __init__(
+        self,
+        shot_path: str,
+        shot_title: str,
+        display_text: Text,
+        gallery: List[Dict[str, Any]],
+        index: int,
+    ):
+        super().__init__(display_text)
+        self.shot_path = shot_path
+        self.shot_title = shot_title
+        self.gallery = gallery
+        self.index = index
 
     def on_click(self, event: events.Click) -> None:
-        # Expandable while the model is still thinking. This refused whenever
-        # the block was unfinished, which is the whole time anyone would want to
-        # read it - the reasoning is arriving exactly then, and waiting for the
-        # finish meant waiting for the answer to arrive before reading why.
-        self.set_expanded(not self.is_expanded)
+        event.stop()
+        event.prevent_default()
+        if not self.shot_path or not os.path.isfile(self.shot_path):
+            return
+        try:
+            from ...core.screenshot_viewer import open_screenshot_in_web
+            url = open_screenshot_in_web(
+                self.shot_path,
+                title=self.shot_title,
+                gallery=self.gallery,
+                index=self.index,
+            )
+            app = getattr(self, "app", None)
+            if app and hasattr(app, "notify"):
+                app.notify(f"Opened Screenshot: {url}", title="Screenshot", timeout=2.5)
+        except Exception:
+            pass
 
 
 class ToolBlock(Vertical):
@@ -1689,6 +1443,11 @@ class ToolBlock(Vertical):
         width: 100%;
         height: auto;
         margin: 0 0 1 0;
+    }
+    ToolBlock .screenshot-tree {
+        width: 100%;
+        height: auto;
+        display: none;
     }
     ToolBlock .tool-details {
         width: 100%;
@@ -1705,6 +1464,13 @@ class ToolBlock(Vertical):
     """
 
     SPINNERS = ["●", "●", "○", "○"]
+    # Tools that expand while they work so the user can watch them write, then
+    # collapse to a single line when finished. Deliberately only these three
+    # families; read/search/command keep their normal behaviour.
+    AUTO_EXPAND_TOOLS = {
+        "write",
+        "summarizing", "summarize", "compact", "context_compact",
+    }
     NON_EXPANDABLE_TOOLS = {
         "read", "scratch", "glob", "search", "grep",
         "web", "webfetch", "fetch", "search_web", "web_search", "websearch", "searchweb",
@@ -1719,34 +1485,33 @@ class ToolBlock(Vertical):
             tl = tl[5:].strip()
         tl_clean = tl.replace("-", "").replace("_", "").replace(" ", "")
         if tl in self.NON_EXPANDABLE_TOOLS or tl_clean in (
-            "web", "webfetch", "fetch", "searchweb", "websearch", "read", "scratch", "todo",
-            "glob", "search", "grep", "googlesearch", "bravesearch",
-            "ask", "memory", "screenshot", "vision", "models", "agentnote",
-            "cmdaicode", "codeagent",
+            "web", "webfetch", "fetch", "searchweb", "websearch", "read", "scratch", "glob", "search", "grep", "googlesearch", "bravesearch", "screenshot", "shots", "browser"
         ):
             return False
         return True
 
     def update_live_code(self, code: str) -> None:
-        """Format and update live code display with line numbers and syntax highlighting."""
+        """Update the live code preview while a write/edit call is streaming.
+
+        Only the tail is rendered: highlighting the whole 100 KB buffer on every
+        progress event stalls the UI thread and freezes the running spinner.
+        The finished block still gets the full syntax-highlighted view.
+        """
         if not code:
             return
-        lexer = get_lexer_for_path(self.target)
-        try:
-            from rich.syntax import Syntax
-            syntax = Syntax(code, lexer, theme="github-dark", line_numbers=True, word_wrap=False)
-            self._safe_update_details(syntax)
-        except Exception:
-            lines = code.splitlines()
-            txt = Text(no_wrap=True)
-            for idx, line in enumerate(lines, 1):
-                num_str = f"  {idx:>4}    "
-                clean_l = str(line).replace("\t", "    ")
-                txt.append(num_str, style="#484f58")
-                txt.append(f"{clean_l}\n", style="#e6edf3")
-            self._safe_update_details(txt)
+        lines = str(code).splitlines()
+        txt = Text(no_wrap=True)
+        for idx, line in enumerate(lines, 1):
+            num_str = f"  {idx:>4}    "
+            clean_l = str(line).replace("\t", "    ")
+            txt.append(num_str, style="#484f58")
+            txt.append(f"{clean_l}\n", style="#e6edf3")
+        self._safe_update_details(txt)
         if self.is_expanded:
             self.details_widget.styles.display = "block"
+            app = getattr(self, "app", None)
+            if app and hasattr(app, "_scroll_chat_to_end_if_enabled"):
+                app._scroll_chat_to_end_if_enabled()
 
     def __init__(self, tool_name: str, target: str, **kwargs):
         super().__init__(classes="tool-block", **kwargs)
@@ -1792,12 +1557,21 @@ class ToolBlock(Vertical):
         self.has_error = has_initial_err
         self.result_data: Optional[Dict[str, Any]] = None
         self.details_text: str = ""
+        self._token_chars: int = len(str(target or ""))
         self.h_offset: int = 0
         self._original_details: Optional[Text] = None
         self._is_mouse_hovered: bool = False
         self._spinner_idx = 0
         self._spinner_timer = None
         self.start_time: float = time.time()
+        # When the block is mounted the tool itself starts executing. If
+        # start_time was backdated to the moment the call began streaming, the
+        # difference is the generation time, which is what a write card needs
+        # to show instead of "0.2s for 1600 lines".
+        self.created_at: float = self.start_time
+        self.has_warning: bool = False
+        self.auto_expanded: bool = False
+        self._user_toggled: bool = False
         self.elapsed_text: str = ""
         self.is_backgrounded: bool = False
         self.bg_task_id: str = ""
@@ -1810,6 +1584,8 @@ class ToolBlock(Vertical):
         self.subagent_index: int = 1
         self.subagent_total: int = 1
         self.subagent_goal: str = ""
+        self.subagent_elapsed: float = 0.0
+        self.subagent_thinking_elapsed: float = 0.0
         self.subagent_system: str = ""
         self.subagent_history: List[Dict[str, Any]] = []
         self.subagent_findings: List[str] = []
@@ -1817,11 +1593,14 @@ class ToolBlock(Vertical):
         self.subagent_tool_count: int = 0
         self.subagent_live_tool: str = ""
         self.subagent_tokens: int = 0
-        self.subagent_elapsed: float = 0.0
         self.subagent_events: List[Dict[str, Any]] = []
+        self.subagent_stream: Any = None
 
         self.summary_live_text: str = ""
+        self.screenshot_captures: List[Dict[str, Any]] = []
+        self._shots_tree_retry_scheduled: bool = False
         self.header_widget = Static("", classes="tool-header")
+        self.shots_tree = Vertical(classes="screenshot-tree")
         is_sum_init = self.tool_name.lower() in ("summarizing", "summarize", "compact", "context_compact")
         self.details_widget = Static("", classes="thinking-body" if is_sum_init else "tool-details")
         self.details_widget.styles.display = "none"
@@ -1839,11 +1618,79 @@ class ToolBlock(Vertical):
 
     def compose(self):
         yield self.header_widget
+        yield self.shots_tree
         yield self.details_widget
         yield self.bg_hint_widget
 
+    def _render_screenshot_tree(self, force_single: bool = False) -> None:
+        min_rows = 1 if (force_single or (self.tool_name or "").lower().strip() == "shots") else 2
+        if len(self.screenshot_captures) < min_rows:
+            return
+        if not self.is_mounted or not getattr(self.shots_tree, "is_mounted", False):
+            if self.is_mounted and not getattr(self, "_shots_tree_retry_scheduled", False):
+                self._shots_tree_retry_scheduled = True
+                self.call_after_refresh(self._render_screenshot_tree, force_single=force_single)
+            return
+        self._shots_tree_retry_scheduled = False
+        try:
+            self.shots_tree.remove_children()
+            total = len(self.screenshot_captures)
+            for idx, cap in enumerate(self.screenshot_captures):
+                branch = "  └─ " if idx == total - 1 else "  ├─ "
+                lbl = str(cap.get("label") or cap.get("target") or "capture").strip()
+                meta_parts = []
+                dev_s = str(cap.get("device") or "").strip()
+                if dev_s:
+                    meta_parts.append(dev_s)
+                w = int(cap.get("width", 0) or 0)
+                h = int(cap.get("height", 0) or 0)
+                if w > 0 and h > 0:
+                    meta_parts.append(f"{w}×{h}")
+                sz = int(cap.get("size_bytes", 0) or 0)
+                if sz > 0:
+                    meta_parts.append(f"{max(1, sz // 1024)} KB")
+                shot_path = str(cap.get("path") or "")
+                if shot_path and not os.path.isfile(shot_path):
+                    meta_parts.append("missing")
+                row_txt = Text(no_wrap=True)
+                row_txt.append(branch, style="dim #6e7681")
+                row_txt.append(lbl, style="#8b949e")
+                if meta_parts:
+                    row_txt.append(f" ({' · '.join(meta_parts)})", style="dim #6e7681")
+                row = _ScreenshotTreeRow(
+                    shot_path=shot_path,
+                    shot_title=lbl,
+                    display_text=row_txt,
+                    gallery=self.screenshot_captures,
+                    index=idx,
+                )
+                self.shots_tree.mount(row)
+            self.shots_tree.styles.display = "block"
+        except Exception:
+            pass
+
+    def add_live_capture(self, cap: Dict[str, Any]) -> None:
+        """Append a captured shot immediately into the tree while Shots is still running."""
+        if not isinstance(cap, dict) or not cap.get("path"):
+            return
+        self.screenshot_captures.append(cap)
+        if not getattr(self, "screenshot_path", ""):
+            self.screenshot_path = str(cap["path"])
+        raw_t = str(getattr(self, "target", "") or cap.get("target") or "shots").split(" (")[0].strip()
+        if len(raw_t) > 38:
+            raw_t = raw_t[:37] + "…"
+        cnt = len(self.screenshot_captures)
+        self.target = f"{raw_t} ({cnt} capture{'s' if cnt != 1 else ''})"
+        self.update_header()
+        self._render_screenshot_tree(force_single=True)
+
     def on_mount(self) -> None:
         self.update_header()
+        if self.screenshot_captures:
+            self.call_after_refresh(
+                self._render_screenshot_tree,
+                force_single=((self.tool_name or "").lower().strip() == "shots"),
+            )
         if self._original_details is not None:
             try:
                 self.details_widget.update(self._original_details)
@@ -1891,6 +1738,81 @@ class ToolBlock(Vertical):
                 return
             elapsed = time.time() - self.start_time
             tl = (self.tool_name or "").lower()
+            if getattr(self, "is_backgrounded", False) and (self.subagent_role or tl in ("subagent", "task")):
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    mgr = BackgroundTaskManager.get_instance()
+                    sid = str(getattr(self, "subagent_id", "") or getattr(self, "bg_task_id", "") or "").strip()
+                    sub_info = mgr.get_subagent(sid) if sid else None
+                    if sub_info is not None:
+                        st = str(sub_info.get("status", "running") or "running").lower()
+                        if st == "running":
+                            ct = str(sub_info.get("current_tool") or "").strip()
+                            ctgt = str(sub_info.get("tool_target") or "").strip()
+                            if ct:
+                                self.subagent_live_tool = f"{ct} {ctgt}".strip()
+                        else:
+                            self.is_backgrounded = False
+                            self.finish_subagent({
+                                "role": self.subagent_role or "Subagent",
+                                "goal": self.subagent_goal,
+                                "system_prompt": self.subagent_system,
+                                "subagent_id": sid,
+                                "status": st,
+                                "summary": str(sub_info.get("result") or ""),
+                                "elapsed": float(sub_info.get("elapsed") or elapsed or 0.0),
+                            })
+                            return
+                except Exception:
+                    pass
+            if getattr(self, "is_backgrounded", False) and not self.subagent_role and tl in (
+                "command", "terminal", "shell", "bash", "cmd", "run_command", "sh", "exec"
+            ):
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    mgr = BackgroundTaskManager.get_instance()
+                    tasks = mgr.list_tasks()
+                    tid = str(getattr(self, "bg_task_id", "") or "").strip()
+                    matched = None
+                    if tid:
+                        for t in tasks:
+                            if str(t.get("task_id", "")).strip() == tid:
+                                matched = t
+                                break
+                    if matched is None:
+                        tgt_cmd = str(getattr(self, "target", "") or "").strip()
+                        for t in reversed(tasks):
+                            if str(t.get("cmd", "")).strip() == tgt_cmd:
+                                matched = t
+                                tid = str(t.get("task_id", "") or "").strip()
+                                if tid:
+                                    self.bg_task_id = tid
+                                break
+                    if matched is not None and not matched.get("running", False):
+                        self.is_backgrounded = False
+                        final_el = float(matched.get("elapsed") or elapsed or 0.0)
+                        if final_el > 0:
+                            self.start_time = time.time() - final_el
+                        rc = matched.get("returncode")
+                        ok = (rc == 0 or rc is None)
+                        t_obj = mgr.get_task(tid) if tid else None
+                        logs = ""
+                        if t_obj is not None:
+                            try:
+                                logs = t_obj.read_logs(max_lines=100)
+                            except Exception:
+                                logs = ""
+                        res_payload: Dict[str, Any] = {
+                            "success": ok,
+                            "output": logs or (f"Completed in {final_el:.1f}s" if ok else f"Exited with code {rc}"),
+                            "exit_code": 0 if ok else rc,
+                        }
+                        if not ok:
+                            res_payload["error"] = f"Command exited with code {rc}"
+                        self.finish(res_payload)
+                        return
+                except Exception:
+                    pass
             if tl in ("read", "file_read", "ls", "grep", "search", "glob") and elapsed > 20.0:
                 self.finish({"result": f"(Completed in {elapsed:.1f}s)"})
                 return
@@ -1949,6 +1871,7 @@ class ToolBlock(Vertical):
             return
         self._original_details = Text(text, no_wrap=True)
         self.details_text = text
+        self._token_chars = max(getattr(self, "_token_chars", 0), len(text) + len(str(self.target or "")))
         try:
             self.details_widget.update(self._original_details)
         except Exception:
@@ -1957,10 +1880,15 @@ class ToolBlock(Vertical):
     def mark_backgrounded(self, task_id: str = "") -> None:
         """Mark this tool/subagent block as running in background."""
         self.is_backgrounded = True
+        self.tool_running = True
         if task_id:
             self.bg_task_id = str(task_id)
+            if self.subagent_role and not getattr(self, "subagent_id", ""):
+                self.subagent_id = str(task_id)
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
+        if self._spinner_timer is None:
+            self._start_spinner()
         self.update_header()
 
     def update_header(self) -> None:
@@ -2005,6 +1933,21 @@ class ToolBlock(Vertical):
                     pass
             target = ("  " + str(target).strip()) if str(target).strip() else ""
         is_exp = self.is_expanded if self.is_tool_expandable() else False
+        if (self.tool_name or "").lower().strip() == "browser":
+            t_clean = str(target or "").strip()
+            target = f"{t_clean}  · click to open" if t_clean else "click to open"
+        elif (self.tool_name or "").lower().strip() == "shots" and self.tool_running:
+            t_clean = str(target or "").strip()
+            target = f"{t_clean}  · click to open" if t_clean else "click to open"
+        elif (self.tool_name or "").lower().strip() in ("screenshot", "shots") and not self.tool_running:
+            has_shot = bool(
+                getattr(self, "screenshot_path", "")
+                or getattr(self, "screenshot_captures", None)
+                or (isinstance(getattr(self, "result_data", None), dict) and self.result_data.get("path"))
+            )
+            if has_shot:
+                t_clean = str(target or "").strip()
+                target = f"{t_clean}  · click to open" if t_clean else "click to open"
         text = render_tool_header(
             self.tool_name,
             target,
@@ -2012,8 +1955,16 @@ class ToolBlock(Vertical):
             is_running=self.tool_running,
             spinner_frame=frame,
             is_error=self.has_error,
+            is_warning=bool(getattr(self, "has_warning", False)),
             display_name=display_name,
-            elapsed_str=self.elapsed_text,
+            elapsed_str=(
+                (
+                    f"{self.elapsed_text} (gen {self.gen_elapsed:.1f}s · exec {self.exec_elapsed:.1f}s)"
+                    if not self.tool_running and self.is_expanded
+                    and getattr(self, "gen_elapsed", 0.0) >= 0.5
+                    else self.elapsed_text
+                )
+            ),
             is_background=bool(getattr(self, "is_backgrounded", False)),
             bg_task_id=str(getattr(self, "bg_task_id", "") or ""),
         )
@@ -2025,10 +1976,34 @@ class ToolBlock(Vertical):
     def set_subagent_progress(self, progress: Any) -> None:
         """Mirror a SubagentProgress event into the chat marker."""
         try:
+            p_stream = getattr(progress, "stream", None)
+            if p_stream is not None:
+                self.subagent_stream = p_stream
+            p_goal = str(getattr(progress, "goal", "") or "").strip()
+            if p_goal and not str(getattr(self, "subagent_goal", "") or "").strip():
+                self.subagent_goal = p_goal
+            p_elapsed = float(getattr(progress, "elapsed", 0.0) or 0.0)
+            if p_elapsed <= 0 and getattr(self, "subagent_started", None):
+                import time as _time
+                p_elapsed = max(0.0, _time.monotonic() - float(self.subagent_started))
+            if p_elapsed > 0:
+                self.subagent_elapsed = max(float(getattr(self, "subagent_elapsed", 0.0) or 0.0), p_elapsed)
+            # Thinking time is not the subagent's runtime. The chat window
+            # measures it per reasoning phase from stream timestamps; never
+            # backfill it from p_elapsed or a finished block would keep
+            # counting after the model stopped thinking.
+            p_think = float(getattr(progress, "thinking_elapsed", 0.0) or 0.0)
+            if p_think > 0:
+                self.subagent_thinking_elapsed = max(
+                    float(getattr(self, "subagent_thinking_elapsed", 0.0) or 0.0), p_think
+                )
             tool = str(getattr(progress, "current_tool", "") or "")
             arg = str(getattr(progress, "tool_arg", "") or "")
             thought = str(getattr(progress, "thought", "") or getattr(progress, "thinking", "") or "")
-            if thought:
+            # Only a Thinking event may replace the reasoning text. Token and
+            # tool progress also carry assistant text, and using it overwrote
+            # the full thought with the last partial sentence.
+            if thought and tool.strip().lower() in ("thinking", "processing"):
                 self.thinking = thought
             if tool.lower() == "thinking":
                 self.subagent_live_tool = "Thinking …"
@@ -2091,23 +2066,49 @@ class ToolBlock(Vertical):
             if hasattr(self, "bg_hint_widget"):
                 self.bg_hint_widget.styles.display = "none"
             self.result_data = agent
-            if agent.get("is_backgrounded") or agent.get("background"):
-                self.is_backgrounded = True
             st = str(agent.get("status", "completed")).lower()
+            if st != "running":
+                self.is_backgrounded = False
+            elif agent.get("is_backgrounded") or agent.get("background"):
+                self.is_backgrounded = True
             self.subagent_status = st
             self.subagent_goal = str(agent.get("goal", "") or self.subagent_goal)
             self.subagent_system = str(agent.get("system_prompt", "") or self.subagent_system)
+            think_val = str(agent.get("thinking", "") or "").strip()
+            if think_val:
+                self.thinking = think_val
             hist = agent.get("history") or []
             if hist:
                 self.subagent_history = list(hist)
+            raw_stream = agent.get("stream") or []
+            if raw_stream:
+                try:
+                    from ...agent.subagents.stream import SubagentStream
+                    self.subagent_stream = SubagentStream.from_list(raw_stream, str(self.subagent_id or ""))
+                except Exception:
+                    pass
             self.subagent_findings = list(agent.get("findings") or [])
             self.subagent_notes = list(agent.get("notes") or [])
             self.subagent_tool_count = int(agent.get("tool_count", 0) or 0)
             self.subagent_live_tool = ""
             self.subagent_events = list(agent.get("events") or [])
-            self.has_error = (st == "failed")
-
             summary = str(agent.get("summary", "")).strip()
+            summary_low = summary.lower()
+            self.has_error = bool(
+                st == "failed"
+                or agent.get("error")
+                or "unknown provider" in summary_low
+                or "subagent failed" in summary_low
+            )
+            if not str(self.subagent_goal or "").strip():
+                for msg in self.subagent_history:
+                    if msg.get("role") == "user":
+                        cand = str(msg.get("content") or "").strip()
+                        if cand and not cand.startswith("[tool:"):
+                            self.subagent_goal = cand[:500]
+                            break
+                if not self.subagent_goal:
+                    self.subagent_goal = summary[:500]
             if st in ("cancelled", "stopped"):
                 self.target = "cancelled"
                 self.subagent_live_tool = "Cancelled"
@@ -2128,12 +2129,24 @@ class ToolBlock(Vertical):
                 if started:
                     import time as _time
                     self.subagent_elapsed = max(0.0, _time.monotonic() - started)
+            # Thinking time keeps whatever the per-phase measurement left.
+            # It used to be max()'d with the whole run length, which made a
+            # finished Thinking header show the subagent's total runtime.
+            reported_think = float(agent.get("thinking_elapsed", 0.0) or 0.0)
+            if reported_think > 0:
+                self.subagent_thinking_elapsed = reported_think
 
             # No details body: a subagent marker never expands, so the chat
             # window is the only place the report, findings and notes appear.
             self._safe_update_details(Text(""))
             self.update_header()
             self.refresh(layout=True)
+            try:
+                card = next((a for a in self.ancestors if isinstance(a, AssistantTurnCard)), None)
+                if card is not None:
+                    card.maybe_finish_after_subagent()
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -2156,6 +2169,7 @@ class ToolBlock(Vertical):
                 s = str(content)
                 self._original_details = Text(s, no_wrap=True)
                 self.details_text = s
+            self._token_chars = max(getattr(self, "_token_chars", 0), len(str(self.details_text or "")) + len(str(self.target or "")))
             self._apply_horizontal_shift()
         except Exception:
             pass
@@ -2210,10 +2224,21 @@ class ToolBlock(Vertical):
     def finish(self, result: Dict[str, Any]) -> None:
         self.tool_running = False
         self._stop_spinner()
+        if isinstance(result, dict):
+            self.result_data = result
+            if (self.tool_name or "").lower().strip() in ("screenshot", "shots") and result.get("path"):
+                self.screenshot_path = str(result.get("path"))
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
-        elapsed = time.time() - self.start_time
+        now = time.time()
+        elapsed = now - self.start_time
         self.elapsed_text = f"{elapsed:.1f}s"
+        # Split for the expanded view. `created_at` is when the tool actually
+        # started executing; the gap before it is generation time. Cards used
+        # to show only the tiny execution slice ("0.2s for 1600 lines").
+        self.gen_elapsed = max(0.0, float(getattr(self, "created_at", now) or now) - float(self.start_time or now))
+        self.exec_elapsed = max(0.0, now - float(getattr(self, "created_at", now) or now))
+        is_soft = bool(result.get("non_fatal") or result.get("skipped"))
         if self.tool_name.lower() in ("execute", "eval", "evaluate") or str(self.target).strip().startswith('{"code":'):
             raw_t = str(self.target)
             url_m = re.search(r"https?://[^\s'\"`\\]+", raw_t)
@@ -2236,7 +2261,12 @@ class ToolBlock(Vertical):
             or (getattr(self, "has_error", False) and result.get("success") is not True and self.tool_name not in ("terminal", "command", "webfetch"))
             or self.tool_name in ("script", "execute")
         )
+        if is_soft:
+            # A capability/API error the model cannot fix by retrying. Keep the
+            # error visible on the card, but do not paint the turn as failed.
+            is_err = False
         self.has_error = is_err
+        self.has_warning = is_soft
         self.update_header()
 
         if self.tool_name == "agent_note" and not is_err:
@@ -2253,6 +2283,26 @@ class ToolBlock(Vertical):
             else:
                 txt.append("  (empty note)\n", style="dim #8b949e")
             self._safe_update_details(txt)
+            return
+
+        if is_soft:
+            err_msg = str(result.get("error") or result.get("stderr") or "Tool unavailable.")
+            txt = Text(no_wrap=False)
+            txt.append("  [!] Tool unavailable:\n", style="bold #d29922")
+            if self.target:
+                txt.append(f"    Target:  {self.target}\n", style="bold #e6edf3")
+            txt.append(f"    Reason:  {err_msg}\n", style="#e3b341")
+            for line in str(result.get("note") or "").splitlines():
+                if line.strip():
+                    txt.append(f"    {line.strip()}\n", style="#8b949e")
+            txt.append("    Continuing without this tool.\n", style="#8b949e")
+            self._safe_update_details(txt)
+            try:
+                self.refresh(layout=True)
+                if self.app:
+                    self.app.refresh()
+            except Exception:
+                pass
             return
 
         if is_err:
@@ -2282,7 +2332,7 @@ class ToolBlock(Vertical):
                 pass
             return
 
-        if self.tool_name in ("edit", "write"):
+        if (self.tool_name or "").lower() in ("edit", "write"):
             import os
             if not self.target or self.target.startswith("(in "):
                 p = result.get("path") or result.get("file") or result.get("target") or result.get("dest")
@@ -2319,6 +2369,16 @@ class ToolBlock(Vertical):
                 diff_entries = result.get("diff_entries", [])
                 if diff_entries:
                     self._safe_update_details(render_edit_diff_opencode(diff_entries, target_file=self.target))
+                elif (
+                    not result.get("path")
+                    and not result.get("content")
+                    and str(result.get("result") or "").strip().lower() in ("completed", "done", "ok")
+                    and getattr(self, "_original_details", None) is not None
+                ):
+                    # add_tool() may eagerly close a previous write with a
+                    # placeholder result. Keep the live code preview instead of
+                    # replacing it with "(Code applied successfully)".
+                    pass
                 else:
                     self._safe_update_details(Text(f"  {self.target}\n  (Code applied successfully)\n", style="#3fb950"))
         elif self.tool_name.lower() in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"):
@@ -2417,14 +2477,39 @@ class ToolBlock(Vertical):
             else:
                 txt.append(f"  No symbols found for query: {self.target}\n", style="dim #8b949e")
             self._safe_update_details(txt)
-        elif self.tool_name == "screenshot":
+        elif self.tool_name in ("screenshot", "shots"):
             txt = Text(no_wrap=True)
-            if result.get("path"):
-                if "(" not in self.target:
-                    self.target = f"{self.target} ({(result.get('size_bytes', 0) // 1024)} KB)"
-                    self.update_header()
+            captures = [c for c in (result.get("captures") or []) if isinstance(c, dict) and c.get("path")]
+            show_tree = (len(captures) >= 2) or (self.tool_name == "shots" and len(captures) >= 1)
+            if show_tree:
+                self.screenshot_captures = captures
+                base_lbl = str(result.get("target") or self.target or self.tool_name).split(" (")[0].strip()
+                if len(base_lbl) > 38:
+                    base_lbl = base_lbl[:37] + "…"
+                cnt = len(captures)
+                self.target = f"{base_lbl} ({cnt} capture{'s' if cnt != 1 else ''})"
+                self.update_header()
+                self._render_screenshot_tree(force_single=(self.tool_name == "shots"))
+                txt.append(f"  {cnt} capture{'s' if cnt != 1 else ''} saved (click any row or header to open)\n", style="dim #8b949e")
+            elif result.get("path"):
+                self.screenshot_captures = []
+                base_lbl = str(result.get("target") or self.target or "screenshot").strip()
+                if len(base_lbl) > 38:
+                    base_lbl = base_lbl[:37] + "…"
+                sel_lbl = str(result.get("selector") or "").strip()
+                if sel_lbl and sel_lbl not in base_lbl:
+                    base_lbl = f"{base_lbl} · {sel_lbl}"
+                meta_parts = []
+                dev_lbl = str(result.get("device") or "").strip()
+                if dev_lbl:
+                    meta_parts.append(dev_lbl)
+                if result.get("full_page"):
+                    meta_parts.append("full")
+                meta_parts.append(f"{max(1, int(result.get('size_bytes', 0) or 0) // 1024)} KB")
+                self.target = f"{base_lbl} ({' · '.join(meta_parts)})"
+                self.update_header()
                 txt.append(f"  {result['path']}\n", style="#e6edf3")
-                txt.append("  (open the file to view; call <tool:vision> to analyze it)\n", style="dim #8b949e")
+                txt.append("  (click card header to open in Web Screenshot Viewer)\n", style="dim #8b949e")
             else:
                 txt.append(f"  Screenshot failed: {result.get('error', 'unknown')}\n", style="#f85149")
             self._safe_update_details(txt)
@@ -2652,14 +2737,22 @@ class ToolBlock(Vertical):
         is_sum_done = self.tool_name.lower() in ("summarizing", "summarize", "compact", "context_compact")
         if is_sum_done:
             self.update_header()
-            if self.is_expanded:
+            if self.auto_expanded and not self._user_toggled:
+                self.set_expanded(False)
+            elif self.is_expanded:
                 self.details_widget.styles.display = "block"
         elif self.tool_name in ("scratch", "todo", "tasks") and self.is_tool_expandable():
             self.set_expanded(True)
         elif self.is_tool_expandable():
-            self.set_expanded(False)
+            # Write collapses after a successful run (unless the user chose to
+            # keep it open). Other tools keep their previous behaviour.
+            if not (self.auto_expanded and self._user_toggled):
+                self.set_expanded(False)
 
         try:
+            app = getattr(self, "app", None)
+            if app and hasattr(app, "_update_bottom_token_bar"):
+                app._update_bottom_token_bar(force=True)
             self.refresh(layout=True)
             if self.app:
                 self.app.refresh()
@@ -2669,14 +2762,26 @@ class ToolBlock(Vertical):
     def set_expanded(self, expanded: bool) -> None:
         if not self.is_tool_expandable():
             return
+        # Write is the live tool: while it is running the user must be able to
+        # watch the code. Other code paths still call set_expanded(False), so
+        # refuse to shrink it until the tool actually finishes.
+        if (
+            not expanded
+            and getattr(self, "tool_running", False)
+            and (self.tool_name or "").lower().strip() == "write"
+            and getattr(self, "auto_expanded", False)
+            and not getattr(self, "_user_toggled", False)
+        ):
+            expanded = True
         self.is_expanded = expanded
         if not expanded:
             self.h_offset = 0
             if self._original_details:
                 self._apply_horizontal_shift()
         self.update_header()
-        # Never show an empty box when there are no details to display.
-        show = expanded and bool(self._original_details)
+        # Expanding something with no details produced a visible empty box, which
+        # reads as a broken click rather than as "nothing here yet". A block
+        show = expanded and (bool(self._original_details) or bool(self.tool_running))
         self.details_widget.styles.display = "block" if show else "none"
         if show and self._original_details:
             self._apply_horizontal_shift()
@@ -2700,6 +2805,52 @@ class ToolBlock(Vertical):
                     if app and hasattr(app, "notify"):
                         app.notify(f"Could not open subagent: {ex}", severity="error")
             return
+        if tl == "browser":
+            event.stop()
+            event.prevent_default()
+            try:
+                from ...browser import open_live_browser_viewer
+                url = open_live_browser_viewer()
+                app = getattr(self, "app", None)
+                if app and hasattr(app, "notify"):
+                    app.notify(f"Opened CMDAI Browser: {url}", title="Browser", timeout=2.5)
+            except Exception:
+                pass
+            return
+
+        if tl in ("screenshot", "shots"):
+            event.stop()
+            event.prevent_default()
+            if tl == "shots" and self.tool_running:
+                try:
+                    from ...browser import open_live_browser_viewer
+                    url = open_live_browser_viewer()
+                    app = getattr(self, "app", None)
+                    if app and hasattr(app, "notify"):
+                        app.notify(f"Opened Live Shots Viewer: {url}", title="Shots", timeout=2.5)
+                except Exception:
+                    pass
+                return
+            shot_p = getattr(self, "screenshot_path", "") or (
+                self.result_data.get("path", "") if isinstance(getattr(self, "result_data", None), dict) else ""
+            )
+            if shot_p and os.path.isfile(shot_p):
+                try:
+                    from ...core.screenshot_viewer import open_screenshot_in_web
+                    gal = list(getattr(self, "screenshot_captures", []) or [])
+                    url = open_screenshot_in_web(
+                        shot_p,
+                        title=str(gal[0].get("label") if gal else (self.target or "")),
+                        gallery=gal or None,
+                        index=0,
+                    )
+                    app = getattr(self, "app", None)
+                    if app and hasattr(app, "notify"):
+                        toast_t = "Shots" if tl == "shots" else "Screenshot"
+                        app.notify(f"Opened Screenshot: {url}", title=toast_t, timeout=2.5)
+                except Exception:
+                    pass
+            return
 
         # Clicking the background shortcut hint sends non-subagent tasks to background
         if getattr(event, "widget", None) == getattr(self, "bg_hint_widget", None):
@@ -2709,21 +2860,10 @@ class ToolBlock(Vertical):
                 return
         if not self.is_tool_expandable():
             return
+        self._user_toggled = True
         if tl in ("summarizing", "summarize", "compact", "context_compact") or self.tool_running:
             self.set_expanded(not self.is_expanded)
             return
-        if self.tool_name == "screenshot" and self.result_data and self.result_data.get("path"):
-            import os as _os
-            import subprocess as _sp
-            p = self.result_data["path"]
-            try:
-                if _os.name == "nt":
-                    _os.startfile(p)
-                else:
-                    _sp.Popen(["xdg-open", p])
-                return
-            except Exception:
-                pass
         w = getattr(event, "widget", None)
         if w is not None:
             if w == self.details_widget:
@@ -2734,64 +2874,3 @@ class ToolBlock(Vertical):
         self.set_expanded(not self.is_expanded)
 
 
-class TodoPreviewBar(Static):
-    """TODO preview bar positioned directly above #input-card, showing max 3 items with scroll."""
-
-    DEFAULT_CSS = """
-    TodoPreviewBar {
-        width: 100%;
-        height: auto;
-        max-height: 6;
-        background: #161b22;
-        border: none;
-        border-bottom: solid #21262d;
-        padding: 0 2 0 2;
-        margin: 0;
-        scrollbar-size-vertical: 0;
-        scrollbar-size-horizontal: 0;
-    }
-    """
-
-    def __init__(self, **kwargs):
-        kwargs.setdefault("id", "todo-preview-bar")
-        super().__init__(**kwargs)
-        self.steps: List[Any] = []
-
-    def update_steps(self, steps: List[Any]) -> None:
-        self.steps = list(steps or [])
-        if not self.steps:
-            self.styles.display = "none"
-            self.update("")
-            try:
-                self.refresh(layout=True)
-            except Exception:
-                pass
-            return
-
-        self.remove_class("hidden")
-        self.styles.display = "block"
-        t = Text()
-        t.append("\n")
-        for idx, s in enumerate(self.steps, 1):
-            if isinstance(s, dict):
-                is_done = bool(s.get("done", False))
-                step_text = str(s.get("text", "") or "")
-            else:
-                step_text = str(s)
-                is_done = False
-
-            if is_done:
-                t.append("  ● ", style="bold #7ee787")
-                t.append(f"{step_text}", style="bold #e6edf3")
-            else:
-                t.append("  ○ ", style="#8b949e")
-                t.append(f"{step_text}", style="#8b949e")
-
-            if idx < len(self.steps):
-                t.append("\n")
-
-        self.update(t)
-        try:
-            self.refresh(layout=True)
-        except Exception:
-            pass

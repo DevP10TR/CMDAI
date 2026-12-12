@@ -120,7 +120,8 @@ class CommandsMixin:
                 "/settings", "/new", "/params", "/help", "/loader",
                 "/exit", "/tools", "/status",
                 "/todo", "/bg",
-                "/ctx", "/mode", "/thinking",
+                "/ctx", "/context", "/mode", "/thinking",
+                "/usage", "/voice", "/voicemodel", "/rules", "/agents",
                 "/changelog", "/update", "/updatesettings", "/mcp",
                 "/custom", "/plugins", "/memory"
             )
@@ -217,6 +218,12 @@ class CommandsMixin:
             "/settings": self._cmd_settings,
             "/summarize": self._cmd_summarize,
             "/ctx": self._cmd_context,
+            "/context": self._cmd_context,
+            "/usage": self._cmd_usage,
+            "/voice": self._cmd_voicemodel,
+            "/voicemodel": self._cmd_voicemodel,
+            "/rules": self._cmd_rules,
+            "/agents": self._cmd_rules,
             "/stats": self._cmd_stats,
             "/changelog": self._cmd_releases,
             "/update": self._cmd_update,
@@ -560,8 +567,61 @@ class CommandsMixin:
             new_loader = str(self.settings.config.get("active_loader", "cpu") or "cpu").strip().lower()
             if new_loader != prev_loader:
                 self._on_loader_selected(new_loader)
+            if hasattr(self, "apply_configured_keybinds"):
+                try:
+                    self.apply_configured_keybinds()
+                except Exception:
+                    pass
+            if hasattr(self, "apply_appearance_settings"):
+                try:
+                    self.apply_appearance_settings()
+                except Exception:
+                    pass
+            if hasattr(self, "_update_meta_bars"):
+                try:
+                    self._update_meta_bars()
+                except Exception:
+                    pass
 
         self.push_screen(SettingsModal(), _on_settings_closed)
+
+    def _cmd_usage(self, arg: str = "") -> None:
+        from ..modals.usage import UsageModal
+        raw = str(arg or "").strip().lower()
+        init_tab = "details" if any(k in raw for k in ("detail", "model")) else "overview"
+        init_year = None
+        for tok in raw.split():
+            if tok.isdigit() and len(tok) == 4:
+                init_year = int(tok)
+                break
+        sess_mgr = getattr(self, "session_manager", None)
+        sess_dir = getattr(sess_mgr, "repo_sessions_dir", "") or ""
+        self.push_screen(
+            UsageModal(
+                sessions_dir=sess_dir,
+                settings=self.settings,
+                initial_tab=init_tab,
+                initial_year=init_year,
+            )
+        )
+
+    def _cmd_voicemodel(self, arg: str = "") -> None:
+        from ..modals.voice_model import VoiceModelModal
+
+        def _on_voice_selected(res: Any) -> None:
+            if isinstance(res, dict):
+                self.notify(
+                    f"Voice model: {res.get('provider')}:{res.get('model')} ({res.get('language')})",
+                    title="Voice",
+                    timeout=3.0,
+                )
+
+        tab = "settings" if str(arg or "").strip().lower() in ("settings", "config", "deps") else "models"
+        self.push_screen(VoiceModelModal(initial_tab=tab), _on_voice_selected)
+
+    def _cmd_rules(self, arg: str = "") -> None:
+        from ..modals.rules import RulesModal
+        self.push_screen(RulesModal(self.workdir))
 
 
     def _cmd_summarize(self, arg: str = "") -> None:
@@ -1569,7 +1629,15 @@ class CommandsMixin:
 
 
     def _cmd_context(self, arg: str = "") -> None:
+        from ...core.model_labels import resolve_runtime_model
+
+        phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+        prefer = "coder" if phase == "exec" else "planner"
+        prov, mod, label = resolve_runtime_model(
+            self.current_provider, self.current_model_id, self.settings, prefer=prefer
+        )
         max_ctx = self._dynamic_limit()
+
         def _on_context_close(updated_pinned: Optional[Dict[str, str]] = None) -> None:
             if updated_pinned is not None:
                 self.pinned_files = updated_pinned
@@ -1577,12 +1645,13 @@ class CommandsMixin:
                 self.notify(f"Context updated ({cnt} file{'s' if cnt != 1 else ''} pinned)", timeout=2.5)
         self.push_screen(
             ContextInspectorModal(
-                model_id=self.current_model_id,
+                model_id=mod,
                 system_prompt=self.system_prompt,
                 messages=self.messages,
                 pinned_files=dict(self.pinned_files),
                 max_context=max_ctx,
-                provider=self.current_provider,
+                provider=prov,
+                display_name=label,
                 workdir=self.workdir,
                 session_stats=dict(self.stats or {}),
             ),

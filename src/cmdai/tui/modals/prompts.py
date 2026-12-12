@@ -11,8 +11,8 @@ from ...core.settings import get_settings
 
 DEFAULT_SYSTEM_PROMPTS = [
     {
-        "name": "CMDAI Assistant (Standard)",
-        "text": "You are CMDAI, an autonomous local AI assistant and Windows PC / CMDAI-CODE controller. Help the user accurately and concisely.",
+        "name": "Code Agent (Standard)",
+        "text": "You are CMDAI, an autonomous terminal AI programming agent running on Windows. Help the user analyze, write, debug, and test code accurately.",
     },
     {
         "name": "Senior Software Architect",
@@ -30,22 +30,59 @@ DEFAULT_SYSTEM_PROMPTS = [
 
 
 class SystemPromptEditScreen(ModalScreen[Optional[Dict[str, str]]]):
-    """Editor modal for creating a new system prompt (Swift style)."""
+    """Editor modal for creating a new system prompt (matching AGENTS.md editor style)."""
 
     BINDINGS = [
         Binding("escape", "cancel_edit", "Cancel"),
         Binding("ctrl+s", "save_prompt", "Save"),
     ]
 
+    DEFAULT_CSS = """
+    SystemPromptEditScreen #modal-dialog {
+        width: 86;
+        max-width: 95%;
+        height: 74%;
+        max-height: 85%;
+    }
+    SystemPromptEditScreen #sp-name,
+    SystemPromptEditScreen #sp-name:focus {
+        background: #0d1117;
+        background-tint: transparent;
+        border: none;
+        padding: 0;
+        margin: 0 0 1 0;
+        color: #e6edf3;
+    }
+    SystemPromptEditScreen #sp-text,
+    SystemPromptEditScreen #sp-text:focus {
+        height: 1fr;
+        min-height: 10;
+        background: #0d1117;
+        background-tint: transparent;
+        border: none;
+        color: #e6edf3;
+    }
+    SystemPromptEditScreen #sp-text .text-area--cursor {
+        background: #ffffff;
+        color: #0d1117;
+    }
+    """
+
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static("[bold white]New system prompt[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
-            yield Input(placeholder="Name", id="sp-name")
-            yield TextArea(id="sp-text")
+            yield Input(placeholder="Prompt name...", id="sp-name")
+            yield TextArea(
+                "",
+                language="markdown",
+                soft_wrap=True,
+                id="sp-text",
+                placeholder="Write system prompt instructions... Press Ctrl+S to save.",
+            )
             with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Save[/] ctrl+s", id="modal-footer-left")
+                yield Static("[#8b949e]Ctrl+S[/] [#6e7681]Save[/]", id="modal-footer-left")
                 yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
@@ -92,9 +129,6 @@ class SystemPromptModal(ModalScreen[Optional[Dict[str, str]]]):
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield Input(placeholder="Search prompts...", id="modal-search")
             yield OptionList(id="modal-list")
-            with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Select[/] enter", id="modal-footer-left")
-                yield Static("[dim]ctrl+s in editor saves[/]", id="modal-footer-right")
 
     def on_mount(self) -> None:
         self._refresh_options()

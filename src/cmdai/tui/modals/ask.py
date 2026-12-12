@@ -3,7 +3,7 @@ from rich.text import Text
 from textual import on, events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -29,23 +29,31 @@ class AskModal(ModalScreen[Any]):
         max-width: 100%;
         height: auto;
         max-height: 60%;
-        background: #161b22;
+        background: #0d1117;
         border: none;
         /* 3 cells of padding, same as the input, so the text lines up with
            the chat cards (2 cell margin + 3 cell padding). */
         padding: 1 3;
     }
+    #ask-modal-dialog #ask-question-scroll {
+        width: 100%;
+        height: auto;
+        max-height: 8;
+        overflow-y: auto;
+        margin: 0 0 1 0;
+    }
     #ask-modal-dialog #ask-question {
-        color: #ffffff;
+        color: #e6edf3;
         text-style: bold;
-        margin: 1 0 1 0;
+        margin: 0;
     }
     #ask-options {
         background: transparent;
         border: none !important;
         width: 100%;
         height: auto;
-        max-height: 8;
+        max-height: 10;
+        overflow-y: auto;
         padding: 0;
         margin: 0 0 1 0;
     }
@@ -54,7 +62,7 @@ class AskModal(ModalScreen[Any]):
         background: transparent;
     }
     #ask-options > .option-list--option-highlighted {
-        background: #1f6feb !important;
+        background: #253449 !important;
         color: #ffffff !important;
         text-style: bold;
     }
@@ -80,9 +88,9 @@ class AskModal(ModalScreen[Any]):
     }
     #ask-custom-input {
         background: #0d1117;
-        border: round #58a6ff;
-        height: 3;
-        padding: 0 1;
+        border: none !important;
+        height: 1;
+        padding: 0;
         color: #e6edf3;
         margin: 0;
     }
@@ -126,6 +134,8 @@ class AskModal(ModalScreen[Any]):
         self.answers: Dict[int, str] = {}
         self.is_custom_mode: bool = False
         self.is_summary_mode: bool = start_in_summary
+        self._hidden_input_card: Any = None
+        self._prev_input_display: Any = None
 
         self._load_current_question_data()
 
@@ -143,10 +153,13 @@ class AskModal(ModalScreen[Any]):
     def _render_tabs_text(self) -> Text:
         t = Text()
         total = len(self.questions)
+        if total == 1 and not self.is_summary_mode:
+            t.append("Confirm", style="bold #e6edf3")
+            return t
         for i in range(total):
             tab_label = f" {self._tab_label(self.questions[i].get('question', ''))} "
             if not self.is_summary_mode and i == self.current_idx:
-                t.append(tab_label, style="bold #ffffff on #1f6feb")
+                t.append(tab_label, style="bold #ffffff on #253449")
             elif i in self.answers:
                 t.append(tab_label, style="bold #7ee787")
             else:
@@ -155,7 +168,7 @@ class AskModal(ModalScreen[Any]):
 
         if total > 1 or self.is_summary_mode:
             if self.is_summary_mode:
-                t.append(" Summary ", style="bold #ffffff on #1f6feb")
+                t.append(" Summary ", style="bold #ffffff on #253449")
             else:
                 t.append(" Summary ", style="#8b949e")
         return t
@@ -169,7 +182,7 @@ class AskModal(ModalScreen[Any]):
         return q or "Question"
 
     def _align_to_input(self) -> None:
-        """Cover the input card: the panel's bottom edge is the screen bottom."""
+        """Measure the input card alignment, then hide it so nothing peeks out behind Confirm."""
         try:
             dlg = self.query_one("#ask-modal-dialog")
             margin = (0, 1, 0, 2)
@@ -181,11 +194,27 @@ class AskModal(ModalScreen[Any]):
                     left_m = max(0, int(reg.x))
                     right_m = max(0, sw - int(reg.right))
                     margin = (0, right_m, 0, left_m)
+                if self._hidden_input_card is None:
+                    self._hidden_input_card = card
+                    self._prev_input_display = card.styles.display
+                card.styles.display = "none"
             except Exception:
                 pass
             dlg.styles.margin = margin
         except Exception:
             pass
+
+    def on_unmount(self) -> None:
+        if self._hidden_input_card is not None:
+            try:
+                prev_disp = self._prev_input_display
+                if prev_disp == "none":
+                    prev_disp = "block"
+                self._hidden_input_card.styles.display = prev_disp
+            except Exception:
+                pass
+            self._hidden_input_card = None
+            self._prev_input_display = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="ask-modal-dialog"):
@@ -193,7 +222,8 @@ class AskModal(ModalScreen[Any]):
                 yield Static(self._render_tabs_text(), id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
 
-            yield Static(f"[bold #ffffff]{self.current_question_text}[/]", id="ask-question")
+            with VerticalScroll(id="ask-question-scroll"):
+                yield Static(f"[bold #ffffff]{self.current_question_text}[/]", id="ask-question")
 
             yield Static("", id="ask-summary-content")
 
@@ -208,9 +238,9 @@ class AskModal(ModalScreen[Any]):
 
             with Horizontal(id="modal-footer"):
                 max_key = len(self.all_choices)
-                nav_hint = "  [←/→: Question]" if len(self.questions) > 1 else ""
+                nav_hint = "   [#8b949e]←/→[/] [#6e7681]Question[/]" if len(self.questions) > 1 else ""
                 yield Static(
-                    f"[1-{max_key}: Pick]{nav_hint}  [enter: Confirm]",
+                    f"[#8b949e]1-{max_key}[/] [#6e7681]Pick[/]{nav_hint}",
                     id="ask-footer-keys",
                 )
 
@@ -254,7 +284,7 @@ class AskModal(ModalScreen[Any]):
             ol.focus()
 
             self.query_one("#ask-footer-keys", Static).update(
-                "[1: Start]  [2: Edit]  [←: Prev]  [enter: Confirm]"
+                "[#8b949e]1[/] [#6e7681]Start[/]   [#8b949e]2[/] [#6e7681]Edit[/]   [#8b949e]←[/] [#6e7681]Prev[/]"
             )
         else:
             summary_widget.styles.display = "none"
@@ -274,9 +304,9 @@ class AskModal(ModalScreen[Any]):
             ol.focus()
 
             max_key = len(self.all_choices)
-            nav_hint = "  [←/→: Question]" if len(self.questions) > 1 else ""
+            nav_hint = "   [#8b949e]←/→[/] [#6e7681]Question[/]" if len(self.questions) > 1 else ""
             self.query_one("#ask-footer-keys", Static).update(
-                f"[1-{max_key}: Pick]{nav_hint}  [enter: Confirm]"
+                f"[#8b949e]1-{max_key}[/] [#6e7681]Pick[/]{nav_hint}"
             )
 
     def _submit_answer(self, ans: str) -> None:

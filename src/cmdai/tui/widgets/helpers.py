@@ -50,10 +50,14 @@ def get_lexer_for_path(path: str) -> str:
 
 def is_api_error_message(text: str) -> bool:
     t = str(text or "").strip()
+    if not t:
+        return False
     tl = t.lower()
-    if tl.startswith(("opencode bridge:", "api error", "error:", "model error:", "provider error:", "**error", "**model connection error", "execution error", "connection error")):
+    if "<tool:" in tl or "```" in tl:
+        return False
+    if tl.startswith(("⚠ api error", "opencode bridge:", "api error", "error:", "model error:", "provider error:", "**error", "**model connection error", "execution error", "connection error")):
         return True
-    if any(k in tl for k in (
+    if len(tl) <= 600 and tl.count("\n") <= 4 and any(k in tl for k in (
         "free usage limit reached",
         "upstream model is overloaded",
         "rate limit reached",
@@ -71,10 +75,92 @@ def is_api_error_message(text: str) -> bool:
     return False
 
 
+def classify_step_api_error(text: str) -> tuple[bool, bool]:
+    """Return ``(is_api_err, is_vision_err)`` for a completed step output.
+
+    Avoids false positives on valid model responses (e.g. HTML/CSS/JS inside
+    ``<tool:write>`` or fenced code blocks containing ``image`` + ``400``/``invalid``).
+    """
+    s_low = str(text or "").lower().strip()
+    if not s_low:
+        return (False, False)
+    if "<tool:" in s_low or "```" in s_low:
+        return (False, False)
+
+    err_prefixes = (
+        "⚠ api error",
+        "api error",
+        "⚠ opencode local error",
+        "opencode local error",
+        "connection error:",
+        "opencode bridge:",
+        "[http 4",
+        "[http 5",
+    )
+    has_err_prefix = s_low.startswith(err_prefixes)
+
+    is_short_err_banner = False
+    if not has_err_prefix and len(s_low) <= 600 and s_low.count("\n") <= 4:
+        is_short_err_banner = bool(
+            "opencode bridge" in s_low
+            or "[http 5" in s_low
+            or "[http 4" in s_low
+            or "free usage limit reached" in s_low
+            or "usage limit reached" in s_low
+            or "api key required" in s_low
+            or ("unauthorized" in s_low and ("401" in s_low or "api" in s_low or "key" in s_low))
+            or ("rate limit" in s_low and ("429" in s_low or "exceeded" in s_low or "reached" in s_low))
+            or "insufficient_quota" in s_low
+            or "quota exceeded" in s_low
+            or ("model not found" in s_low and "error" in s_low)
+            or ("503" in s_low and "service" in s_low)
+        )
+
+    is_api_err = bool(has_err_prefix or is_short_err_banner)
+    is_vision_err = bool(
+        is_api_err
+        and any(k in s_low for k in ("image", "vision", "multimodal"))
+        and any(k in s_low for k in ("400", "422", "unsupported", "not support", "invalid", "content type"))
+    )
+    return (is_api_err, is_vision_err)
+
+
 def copy_text_to_clipboard(text: str) -> bool:
-    """Copies text to clipboard safely using pyperclip or Windows clip.exe."""
+    """Copies text to clipboard safely using Win32 API (fast), pyperclip, or clip.exe."""
     if not text:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            k32.GlobalAlloc.restype = wintypes.HGLOBAL
+            k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            k32.GlobalLock.restype = wintypes.LPVOID
+            k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+            data = text.encode("utf-16-le") + b"\x00\x00"
+            if u32.OpenClipboard(None):
+                try:
+                    u32.EmptyClipboard()
+                    h_mem = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                    if h_mem:
+                        ptr = k32.GlobalLock(h_mem)
+                        if ptr:
+                            ctypes.memmove(ptr, data, len(data))
+                            k32.GlobalUnlock(h_mem)
+                            u32.SetClipboardData(CF_UNICODETEXT, h_mem)
+                            return True
+                finally:
+                    u32.CloseClipboard()
+        except Exception:
+            pass
     try:
         import pyperclip
         pyperclip.copy(text)
@@ -123,3 +209,23 @@ def build_diff_text_from_details(details: Dict[str, Any]) -> str:
         cmd = details.get("cmd") or target
         return f"$ {cmd}\n\n# Terminal shell command execution requested by agent.\n# Press Allow (y) to run or Reject (n) to skip."
     return "(Preview unavailable)"
+
+
+INTERNAL_NUDGE_PREFIXES = (
+    "Kontynuuj na podstawie",
+    "Nie zatrzymuj się na samej",
+    "Wywołaj teraz subagenta",
+    "oraz przedstawić zwięzłe",
+    "Zakończyłeś fazę myślenia",
+    "Narzędzia zostały już wykonane",
+    "W trybie PLAN musisz",
+    "PLAN MODE ACTIVE:",
+    "<plan>",
+    "[PLAN REVIEW DUE",
+)
+
+
+def is_internal_nudge_text(text: str) -> bool:
+    """Return True for internal worker nudges that should not appear as user timeline turns."""
+    s = str(text or "").lstrip()
+    return any(s.startswith(p) for p in INTERNAL_NUDGE_PREFIXES)

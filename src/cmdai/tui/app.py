@@ -68,6 +68,7 @@ from .widgets import (
     ApprovalBar,
     AssistantTurnCard,
     AutoExpandingInput,
+    BottomStatusBar,
     ClickableMessage,
     HintRow,
     ThinkingBlock,
@@ -473,6 +474,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                         yield Static("", id="input-meta-thinking", classes="meta-clickable")
                         yield Static("", id="input-meta-spacer")
                         yield Static("", id="input-meta-right")
+                yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
 
 
     def on_mount(self) -> None:

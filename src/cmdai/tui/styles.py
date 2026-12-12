@@ -349,8 +349,10 @@ Tooltip.-timeline-tooltip {
 .assistant-card {
     background: transparent;
     border: none;
-    padding: 1 3;
-    margin: 1 0;
+    /* Test: no outer vertical margin. The first block's own spacing decides
+       the top gap; this shows whether the card was adding a second line. */
+    padding: 0 3;
+    margin: 0;
     width: 100%;
     color: #e6edf3;
     min-height: 0;
@@ -426,12 +428,14 @@ Tooltip.-timeline-tooltip {
     height: auto;
     width: 100%;
     padding: 0;
-    margin: 1 0;
+    /* Bottom-only spacing. Two adjacent blocks each contributing a top and a
+       bottom margin produced the two blank lines seen between sections. */
+    margin: 0 0 1 0;
     background: transparent;
 }
 
 .live-tool-indicator {
-    height: 1;
+    height: auto;
     width: 100%;
     margin: 0 0 1 0;
     padding: 0;
@@ -441,16 +445,16 @@ Tooltip.-timeline-tooltip {
 .card-footer {
     height: 1;
     width: 100%;
-    margin-top: 1;
+    /* The block above already contributes one line; a top margin here made
+       the footer sit two lines below the last text. */
+    margin-top: 0;
     padding: 0;
     color: #8b949e;
 }
 
-/* A subagent window has nothing after the footer - the task dock is above it -
-   so the last line of the report sat hard against the bottom edge. One line
-   under it. Scoped to the subagent card on purpose: the lead agent's turns are
-   separated by the next user message, so adding a line there would add a line
-   between every pair of turns. */
+/* The dock no longer supplies a top line; the footer supplies the one line
+   under the report instead, so the bottom spacing is the same whether the
+   footer is visible (finished run) or absent (still streaming). */
 .subagent-card .card-footer {
     margin-bottom: 1;
 }
@@ -472,11 +476,26 @@ Tooltip.-timeline-tooltip {
     margin: 0;
 }
 
+#bottom-status-bar {
+    width: 100%;
+    height: 1;
+    background: #000000;
+    padding: 0 3 0 3;
+    margin: 0;
+}
+
+/* The "more below" row must not add a line of its own: it sits inside the one
+   blank line the transcript already leaves above the input. Pulling the dock
+   up by one row makes the hint replace that gap instead of stacking on it. */
+#bottom-dock.jump-visible {
+    margin-top: -1;
+}
+
 
 #todo-preview-bar {
     width: 100%;
     height: auto;
-    max-height: 6;
+    max-height: 4;
     background: #161b22;
     border: none;
     border-bottom: solid #21262d;
@@ -494,6 +513,8 @@ Tooltip.-timeline-tooltip {
 #approval-bar {
     width: 100%;
     height: auto;
+    max-height: 10;
+    overflow-y: auto;
     background: #161b22;
     border: none;
     border-bottom: solid #21262d;
@@ -534,28 +555,31 @@ Tooltip.-timeline-tooltip {
 }
 
 #approval-btn-approve, .btn-approve {
-    background: #238636;
-    color: #ffffff;
+    background: #1b3826;
+    color: #7ee787;
 }
 
 #approval-btn-approve:hover, .btn-approve:hover {
-    background: #2ea043;
-}
-
-#approval-btn-reject, .btn-reject {
-    background: #b62324;
+    background: #234730;
     color: #ffffff;
 }
 
+#approval-btn-reject, .btn-reject {
+    background: #3a1d20;
+    color: #f85149;
+}
+
 #approval-btn-reject:hover, .btn-reject:hover {
-    background: #da3633;
+    background: #4d2529;
+    color: #ffffff;
 }
 
 #approval-diff-preview {
     width: 100%;
     height: auto;
-    max-height: 12;
+    max-height: 10;
     min-height: 2;
+    overflow-y: auto;
     background: #0d1117;
     border: none;
     border-top: solid #21262d;
@@ -594,10 +618,33 @@ HintRow, .cmd-hint {
     color: #e6edf3;
 }
 
+HintRow:hover, .cmd-hint:hover {
+    background: #21262d;
+    color: #ffffff;
+}
+
 HintRow.selected, .cmd-hint.selected {
-    background: #1f6feb !important;
+    background: #2b323c !important;
     color: #ffffff !important;
     text-style: bold;
+}
+
+#loop-lock-banner {
+    display: none;
+    width: 100%;
+    height: 3;
+    min-height: 3;
+    background: #161b22;
+    border: none;
+    outline: none;
+    padding: 1 3 1 3;
+    color: #8b949e;
+}
+
+#loop-lock-banner.armed {
+    background: #161b22;
+    border: none;
+    color: #d29922;
 }
 
 #prompt-input, #prompt-input:focus, #prompt-input.-focus {
@@ -685,6 +732,12 @@ HintRow.selected, .cmd-hint.selected {
     text-align: right;
 }
 
+#hero-meta-mic, #input-meta-mic {
+    width: auto;
+    color: #8b949e;
+    padding-right: 1;
+}
+
 .meta-clickable {
     color: #8b949e;
 }
@@ -763,7 +816,7 @@ HintRow.selected, .cmd-hint.selected {
    ═════════════════════════════════════════════════════════════ */
 ModalScreen {
     align: center middle;
-    background: rgba(0, 0, 0, 0.70);
+    background: rgba(0, 0, 0, 0.88);
     color: #e6edf3;
 }
 
@@ -781,7 +834,7 @@ ModalScreen {
     width: 78;
     max-width: 95%;
     height: auto;
-    background: #161b22;
+    background: #0d1117;
     border: none;
     padding: 1 2;
 }
@@ -902,8 +955,9 @@ ModalScreen {
     color: #6e7681;
 }
 
-Input, #modal-dialog Input, #modal-search, #sp-name, #api-key-input, #model-name-input, #plan-new-input, #commit-input, #file-search-input {
-    background: #161b22;
+Input, #modal-dialog Input, #ask-modal-dialog Input, #modal-search, #sp-name, #api-key-input, #model-name-input, #plan-new-input, #commit-input, #file-search-input {
+    background: #0d1117;
+    background-tint: transparent;
     border: none !important;
     outline: none !important;
     padding: 0 1;
@@ -914,10 +968,63 @@ Input, #modal-dialog Input, #modal-search, #sp-name, #api-key-input, #model-name
     color: #e6edf3;
 }
 
-Input:focus, Input.-focus, #modal-dialog Input:focus, #modal-dialog Input.-focus, #modal-search:focus, #sp-name:focus, #api-key-input:focus, #model-name-input:focus, #ask-custom-input:focus, #plan-new-input:focus, #commit-input:focus, #file-search-input:focus {
-    background: #21262d;
+Input:focus, Input.-focus, #modal-dialog Input:focus, #modal-dialog Input.-focus, #ask-modal-dialog Input:focus, #ask-modal-dialog Input.-focus, #modal-search:focus, #sp-name:focus, #api-key-input:focus, #model-name-input:focus, #ask-custom-input:focus, #plan-new-input:focus, #commit-input:focus, #file-search-input:focus {
+    background: #0d1117;
+    background-tint: transparent;
     border: none !important;
     outline: none !important;
+}
+
+#modal-dialog.models-oc-dialog #models-top-bar #provider-filter,
+#modal-dialog.models-oc-dialog #models-top-bar #provider-filter:focus,
+#modal-dialog.models-oc-dialog #models-top-bar #provider-filter.-focus,
+#modal-dialog.models-oc-dialog #models-top-bar #provider-search,
+#modal-dialog.models-oc-dialog #models-top-bar #provider-search:focus,
+#modal-dialog.models-oc-dialog #models-top-bar #provider-search.-focus,
+#modal-dialog.verify-dialog #verify-cmd-input,
+#modal-dialog.verify-dialog #verify-cmd-input:focus,
+#modal-dialog.verify-dialog #verify-cmd-input.-focus {
+    background: #0d1117;
+    background-tint: transparent;
+    padding: 0;
+    margin: 0;
+    border: none !important;
+    outline: none !important;
+}
+
+#modal-dialog.models-oc-dialog #provider-filter .input--cursor,
+#modal-dialog.models-oc-dialog #provider-search .input--cursor,
+#modal-dialog.verify-dialog #verify-cmd-input .input--cursor {
+    background: #ffffff;
+    color: #0d1117;
+}
+
+#modal-dialog.models-oc-dialog {
+    width: 82;
+    max-width: 92%;
+    height: 24;
+    max-height: 84%;
+    background: #0d1117;
+    padding: 1 2;
+}
+
+#modal-dialog.models-oc-dialog #modal-list {
+    height: 1fr;
+    max-height: 100%;
+    background: #0d1117;
+    padding: 0;
+    margin: 0;
+    scrollbar-size-vertical: 0;
+    scrollbar-size-horizontal: 0;
+}
+
+#modal-dialog.models-oc-dialog #modal-footer,
+#modal-dialog.verify-dialog #modal-footer {
+    height: 2;
+    margin-top: 0;
+    padding: 0;
+    border-top: solid #21262d;
+    color: #6e7681;
 }
 
 Input .input--placeholder {
@@ -925,7 +1032,7 @@ Input .input--placeholder {
 }
 
 Input .input--cursor {
-    background: #58a6ff;
+    background: #ffffff;
     color: #0d1117;
 }
 
@@ -989,8 +1096,23 @@ Input .input--cursor {
 
 #modal-dialog.sessions-dialog #modal-list {
     height: auto;
-    max-height: 16;
+    max-height: 18;
     overflow-x: hidden;
+    scrollbar-size-vertical: 0;
+    scrollbar-size-horizontal: 0;
+}
+
+/* Saved Conversations (/sessions): fixed-height dialog and a list that is a
+   real scroll region, matching /models. The number of visible rows never
+   changes, so moving the highlight can't resize or re-measure anything. */
+#modal-dialog.sessions-dialog.sessions-nav {
+    height: 26;
+    max-height: 84%;
+}
+
+#modal-dialog.sessions-dialog.sessions-nav #modal-list {
+    height: 1fr;
+    max-height: 100%;
 }
 
 /* MCP servers: rows stay one line, prose goes in the line at the bottom. */
@@ -1007,16 +1129,14 @@ Input .input--cursor {
        Without a cap the list grows and pushes the bottom line off. */
     max-height: 14;
     border: none;
-    border-top: solid #21262d;
     margin: 0;
     padding: 0;
 }
 
 #mcp-empty {
-    padding: 1 2;
+    padding: 0 0 1 0;
     color: #6e7681;
     border: none;
-    border-top: solid #21262d;
     height: auto;
 }
 
@@ -1029,20 +1149,21 @@ Input .input--cursor {
     background: #0d1117;
     border: none;
     border-top: solid #21262d;
-    padding: 0 1;
+    padding: 1 0 0 0;
     margin: 0;
     color: #8b949e;
+    display: none;
     scrollbar-size-vertical: 1;
     scrollbar-color: #30363d;
     scrollbar-background: #0d1117;
 }
 
 #mcp-footer {
-    padding: 0 1;
+    padding: 0;
     color: #6e7681;
     border: none;
     border-top: solid #21262d;
-    height: auto;
+    height: 2;
 }
 
 /* Add server: a small form, same dialog chrome. */
@@ -1108,6 +1229,24 @@ Input .input--cursor {
     margin-top: 1;
 }
 
+#mcp-add-save-btn {
+    width: 100%;
+    height: 1;
+    min-height: 1;
+    background: #1b3826;
+    color: #7ee787;
+    border: none !important;
+    text-style: bold;
+    margin-top: 1;
+}
+
+#mcp-add-save-btn:hover,
+#mcp-add-save-btn:focus {
+    background: #234730;
+    color: #ffffff;
+    border: none !important;
+}
+
 #mcp-add-hint {
     color: #6e7681;
     width: 1fr;
@@ -1155,6 +1294,7 @@ Input .input--cursor {
     border-top: solid #21262d;
     padding: 1 0 0 0;
     margin: 1 0 0 0;
+    display: none;
     scrollbar-size-vertical: 1;
     scrollbar-color: #30363d;
     scrollbar-background: #0d1117;
@@ -1281,14 +1421,16 @@ OptionList:focus > .option-list--option-highlighted,
 OptionList:focus > .option-list--option-selected,
 OptionList > .option-list--option-highlighted,
 OptionList > .option-list--option-selected {
-    background: #21262d !important;
+    background: #253449 !important;
     color: #ffffff !important;
     text-style: bold;
 }
 
 #modal-footer {
-    height: 1;
-    margin-top: 1;
+    height: 2;
+    margin-top: 0;
+    padding: 0;
+    border-top: solid #21262d;
     width: 100%;
     color: #6e7681;
 }
@@ -1325,21 +1467,21 @@ OptionList > .option-list--option-selected {
 #diff-files-sidebar {
     width: 38;
     height: 100%;
-    background: #161b22;
-    border-right: solid #30363d;
+    background: #0d1117;
+    border-right: solid #21262d;
     padding: 0;
 }
 
 #diff-sidebar-title {
-    background: #21262d;
-    color: #8b949e;
+    background: #0d1117;
+    color: #6e7681;
     padding: 0 1;
     height: 1;
     text-style: bold;
 }
 
 #diff-file-list {
-    background: #161b22;
+    background: #0d1117;
     border: none !important;
     height: 1fr;
     padding: 0;
@@ -1354,7 +1496,7 @@ OptionList > .option-list--option-selected {
 }
 
 #diff-file-list > .option-list--option-highlighted {
-    background: #21262d !important;
+    background: #253449 !important;
     color: #ffffff !important;
     text-style: bold;
 }
@@ -1370,9 +1512,9 @@ OptionList > .option-list--option-selected {
 
 #diff-preview-header {
     height: 1;
-    background: #161b22;
+    background: #0d1117;
     color: #e6edf3;
-    padding: 0 1;
+    padding: 0;
     margin-bottom: 1;
     text-style: bold;
 }
@@ -1382,65 +1524,70 @@ OptionList > .option-list--option-selected {
     height: auto;
 }
 
-/* Actions live in the footer row: one line high, buttons only. */
+/* Actions live in the footer row: full width buttons. */
 #diff-footer-actions {
-    width: auto;
+    width: 100%;
     height: 1;
     align-vertical: middle;
-    margin: 0 2 0 0;
+    margin: 0;
 }
 
 #diff-commit-btn {
-    width: auto;
+    width: 1fr;
     height: 1;
     min-height: 1;
-    background: #238636;
-    color: #ffffff;
+    background: #1b3826;
+    color: #7ee787;
     border: none !important;
     padding: 0 2;
     text-style: bold;
 }
 
 #diff-commit-btn:hover {
-    background: #2ea043;
+    background: #234730;
+    color: #ffffff;
 }
 
 #diff-commit-btn:focus {
-    background: #2ea043;
+    background: #234730;
+    color: #ffffff;
     border: none !important;
 }
 
 #diff-reject-btn {
-    width: auto;
+    width: 1fr;
     height: 1;
     min-height: 1;
     margin-left: 1;
-    background: #b62324;
-    color: #ffffff;
+    background: #3a1d20;
+    color: #f85149;
     border: none !important;
     padding: 0 2;
     text-style: bold;
 }
 
 #diff-reject-btn:hover {
-    background: #da3633;
+    background: #4d2529;
+    color: #ffffff;
 }
 
 #diff-reject-btn:focus {
-    background: #da3633;
+    background: #4d2529;
+    color: #ffffff;
     border: none !important;
 }
 
 #commit-box {
-    height: 3;
+    height: auto;
     margin: 1 0 0 0;
-    background: #161b22;
-    padding: 0 1;
+    background: #0d1117;
+    padding: 0;
 }
 
 #commit-label {
     height: 1;
     color: #8b949e;
+    margin-bottom: 0;
 }
 
 #commit-input {
@@ -1450,12 +1597,13 @@ OptionList > .option-list--option-selected {
     height: 1;
     min-height: 1;
     max-height: 1;
-    padding: 0 1;
+    padding: 0;
+    margin: 0 0 1 0;
     color: #e6edf3;
 }
 
 #commit-input:focus {
-    background: #21262d;
+    background: #0d1117;
     border: none;
     outline: none;
 }
@@ -1544,9 +1692,9 @@ OptionList:focus {
 #context-info-sidebar {
     width: 42;
     height: 100%;
-    background: #161b22;
-    border-right: solid #30363d;
-    padding: 0 1;
+    background: #0d1117;
+    border-right: solid #21262d;
+    padding: 0 1 0 0;
     scrollbar-size-vertical: 1;
     scrollbar-color: #30363d;
 }
@@ -1560,9 +1708,9 @@ OptionList:focus {
 
 #context-tree-header {
     height: 1;
-    background: #161b22;
+    background: #0d1117;
     color: #e6edf3;
-    padding: 0 1;
+    padding: 0;
     margin-bottom: 1;
     text-style: bold;
 }

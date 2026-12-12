@@ -91,6 +91,8 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
     BINDINGS = [
         Binding("escape", "dismiss_modal", "Close"),
         Binding("space", "toggle_pin", "Toggle Pin", show=False),
+        Binding("c", "compact_now", "Compact"),
+        Binding("u", "unpin_all", "Unpin All"),
     ]
 
     def __init__(
@@ -101,6 +103,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         pinned_files: Dict[str, str] = None,
         max_context: int = 8192,
         provider: str = "",
+        display_name: str = "",
         workdir: str = ".",
         session_stats: Optional[Dict[str, Any]] = None,
         **kwargs
@@ -108,6 +111,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         super().__init__(**kwargs)
         self.model_id = model_id
         self.provider = provider
+        self.display_name = str(display_name or "").strip()
         self.system_prompt = system_prompt or ""
         self.messages = messages or []
         self.pinned_files = dict(pinned_files or {})
@@ -117,19 +121,113 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         self.settings = get_settings()
 
     def _estimate_tokens(self, text: str) -> int:
-        return max(1, len(text) // 4)
+        return max(1, len(text) // 4) if text else 0
 
-    def _render_info_content(self) -> str:
+    def _compute_breakdown(self) -> Dict[str, Any]:
         sys_tokens = self._estimate_tokens(self.system_prompt)
         pinned_tokens = sum(self._estimate_tokens(content) for content in self.pinned_files.values())
-        msg_tokens = sum(self._estimate_tokens(str(m.get("content", ""))) for m in self.messages)
-        total_used = sys_tokens + pinned_tokens + msg_tokens
+        user_tokens = 0
+        assistant_tokens = 0
+        tool_tokens = 0
+        heaviest: List[tuple] = []
+
+        for path, content in self.pinned_files.items():
+            tok = self._estimate_tokens(content)
+            if tok > 0:
+                heaviest.append((tok, f"Pinned: {path}"))
+
+        for idx, m in enumerate(self.messages):
+            role = str(m.get("role", "") or "").lower()
+            raw = str(m.get("content", "") or "")
+            tok = self._estimate_tokens(raw)
+            think_raw = str(m.get("thinking", "") or m.get("reasoning_content", "") or "")
+            think_tok = self._estimate_tokens(think_raw)
+            tc_tok = 0
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            tc_tok += self._estimate_tokens(
+                                str(fn.get("name", "") or "") + str(fn.get("arguments", "") or "")
+                            )
+                        else:
+                            tc_tok += self._estimate_tokens(str(tc))
+                    else:
+                        tc_tok += self._estimate_tokens(str(tc or ""))
+            stripped = raw.lstrip()
+            if role == "tool" or stripped.startswith(("[tool:", "<tool_response")):
+                tool_tokens += tok + tc_tok
+                if tok + tc_tok > 0:
+                    first_line = stripped.splitlines()[0][:36] if stripped else f"tool #{idx + 1}"
+                    heaviest.append((tok + tc_tok, f"Tool: {first_line}"))
+            elif role == "user":
+                user_tokens += tok
+            else:
+                assistant_tokens += tok + think_tok
+                if tc_tok > 0:
+                    tool_tokens += tc_tok
+                    heaviest.append((tc_tok, f"Tool call #{idx + 1}"))
+
+        # Estimate rules & memory in workdir
+        rules_tokens = 0
+        for rname in ("AGENTS.md", ".cmdaicode/AGENTS.md", ".cmdai/memory.md"):
+            rp = os.path.join(self.workdir, rname)
+            if os.path.isfile(rp):
+                try:
+                    with open(rp, "r", encoding="utf-8", errors="replace") as f:
+                        rules_tokens += self._estimate_tokens(f.read(64_000))
+                except Exception:
+                    pass
+
+        # Estimate MCP & tool schemas if app has mcp_client
+        mcp_tokens = 0
+        mcp_tool_count = 0
+        try:
+            app = getattr(self, "app", None)
+            client = getattr(app, "mcp_client", None) if app else None
+            if client and hasattr(client, "tool_definitions"):
+                defs = client.tool_definitions() or []
+                mcp_tool_count = len(defs)
+                mcp_tokens = sum(self._estimate_tokens(str(d)) for d in defs)
+        except Exception:
+            pass
+
+        msg_tokens = user_tokens + assistant_tokens + tool_tokens
+        total_used = sys_tokens + pinned_tokens + msg_tokens + mcp_tokens + rules_tokens
+        sess_cfg = self.settings.config.get("session", {}) if isinstance(self.settings.config.get("session"), dict) else {}
+        threshold_pct = max(50, min(99, int(sess_cfg.get("auto_compact_threshold", 97) or 97)))
+        compact_at_tokens = int((self.max_context * threshold_pct) / 100)
+        left_before_compact = max(0, compact_at_tokens - total_used)
+
+        heaviest.sort(key=lambda x: x[0], reverse=True)
+        return {
+            "sys_tokens": sys_tokens,
+            "pinned_tokens": pinned_tokens,
+            "user_tokens": user_tokens,
+            "assistant_tokens": assistant_tokens,
+            "tool_tokens": tool_tokens,
+            "msg_tokens": msg_tokens,
+            "mcp_tokens": mcp_tokens,
+            "mcp_tool_count": mcp_tool_count,
+            "rules_tokens": rules_tokens,
+            "total_used": total_used,
+            "threshold_pct": threshold_pct,
+            "left_before_compact": left_before_compact,
+            "top_heaviest": heaviest[:3],
+        }
+
+    def _render_info_content(self) -> str:
+        bd = self._compute_breakdown()
+        total_used = bd["total_used"]
         pct = min(100, int((total_used / max(1, self.max_context)) * 100))
 
         bar_len = 26
         fill_len = int(bar_len * (pct / 100.0))
         empty_len = bar_len - fill_len
-        bar = f"[#58a6ff]{'█' * fill_len}[/][#30363d]{'░' * empty_len}[/]"
+        bar_color = "#f85149" if pct >= bd["threshold_pct"] else ("#d29922" if pct >= int(bd["threshold_pct"] * 0.8) else "#58a6ff")
+        bar = f"[{bar_color}]{'█' * fill_len}[/][#30363d]{'░' * empty_len}[/]"
 
         cap = get_model_capability(self.model_id, provider_id=self.provider)
         gen = self.settings.config.get("generation", {})
@@ -142,23 +240,39 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         if self.session_stats:
             session_tokens = int(self.session_stats.get("tokens_in", 0) or 0) + int(self.session_stats.get("tokens_out", 0) or 0)
 
+        model_label = self.display_name or self.model_id
+        model_detail = self.provider or "active"
+        if self.display_name and self.model_id:
+            model_detail = f"{self.model_id} · {model_detail}"
         lines = [
-            f"[dim]Model:[/]          [bold white]{self.model_id}[/] [dim]({self.provider or 'active'})[/dim]",
-            f"[dim]Active Window:[/]  [bold #58a6ff]{total_used:,}[/] [dim]/ {self.max_context:,} tokens ({pct}%)[/dim] [dim](for Summarizing)[/dim]",
+            f"[dim]Model:[/]          [bold white]{model_label}[/] [dim]({model_detail})[/dim]",
+            f"[dim]Active Window:[/]  [bold #58a6ff]{total_used:,}[/] [dim]/ {self.max_context:,} tokens ({pct}%)[/dim]",
             f"{bar}",
+            f"[dim]Auto-Compact:[/]   [bold white]{bd['threshold_pct']}%[/] [dim]· {bd['left_before_compact']:,} tokens left[/dim]",
             f"[dim]Session Usage:[/]  [bold #bc8cff]{session_tokens:,}[/] [dim]tokens cumulative (API total)[/dim]\n",
             "[bold white]Active Context Breakdown[/]",
-            f"  [b #58a6ff]•[/] System Prompt:    {sys_tokens:>6,} tokens",
-            f"  [b #58a6ff]•[/] Pinned Files ({len(self.pinned_files)}): {pinned_tokens:>6,} tokens",
-            f"  [b #58a6ff]•[/] Chat Turns ({len(self.messages)}):   {msg_tokens:>6,} tokens",
+            f"  [b #58a6ff]•[/] System Prompt:     {bd['sys_tokens']:>6,} tokens",
+            f"  [b #58a6ff]•[/] MCP & Schemas ({bd['mcp_tool_count']}): {bd['mcp_tokens']:>6,} tokens",
+            f"  [b #58a6ff]•[/] Rules & Memory:    {bd['rules_tokens']:>6,} tokens",
+            f"  [b #58a6ff]•[/] Pinned Files ({len(self.pinned_files)}):  {bd['pinned_tokens']:>6,} tokens",
+            f"  [b #58a6ff]•[/] User Messages:     {bd['user_tokens']:>6,} tokens",
+            f"  [b #58a6ff]•[/] Assistant Turns:   {bd['assistant_tokens']:>6,} tokens",
+            f"  [b #58a6ff]•[/] Tool Outputs:      {bd['tool_tokens']:>6,} tokens",
             f"  [b #58a6ff]•[/] Free Headroom:     {max(0, self.max_context - total_used):>6,} tokens\n",
-            "[bold white]Thinking & Reasoning[/]",
         ]
+
+        if bd["top_heaviest"]:
+            lines.append("[bold white]Top 3 Heaviest[/]")
+            for tok, label in bd["top_heaviest"]:
+                lines.append(f"  [b #d29922]•[/] {label} [dim]({tok:,}t)[/dim]")
+            lines.append("")
+
+        lines.append("[bold white]Thinking & Reasoning[/]")
 
         if levels:
             budget = budget_for(
                 self.provider or "", active_reasoning,
-                cap.context_limit if cap else 0,
+                (cap.context_limit if cap and cap.context_limit else self.max_context),
             )
             lines.extend([
                 f"  [b #3fb950]•[/] Status:          [b #3fb950]Detected[/]",
@@ -191,7 +305,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
                     yield Static(self._render_info_content(), id="context-info-content")
 
                 with Vertical(id="context-tree-container"):
-                    yield Static("[bold white]Workspace Files[/] [dim]— Space/Enter to Pin or Unpin[/dim]", id="context-tree-header")
+                    yield Static("[bold white]Workspace Files[/]", id="context-tree-header")
                     yield ContextDirectoryTree(
                         pathlib.Path(self.workdir),
                         pinned=set(self.pinned_files.keys()),
@@ -200,13 +314,11 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
 
             with Horizontal(id="modal-footer"):
                 yield Static(
-                    "[b #58a6ff]Space / Enter[/] Pin/Unpin file   [dim]Esc: Save & Close[/dim]",
+                    "[#8b949e]Space[/] [#6e7681]Pin/Unpin[/]   [#8b949e]C[/] [#6e7681]Compact[/]   [#8b949e]U[/] [#6e7681]Unpin All[/]",
                     id="modal-footer-left",
                 )
-                sys_tokens = self._estimate_tokens(self.system_prompt)
-                pinned_tokens = sum(self._estimate_tokens(content) for content in self.pinned_files.values())
-                msg_tokens = sum(self._estimate_tokens(str(m.get("content", ""))) for m in self.messages)
-                total_used = sys_tokens + pinned_tokens + msg_tokens
+                bd = self._compute_breakdown()
+                total_used = bd["total_used"]
                 pct = min(100, int((total_used / max(1, self.max_context)) * 100))
                 yield Static(f"[dim]{total_used:,} / {self.max_context:,} tokens ({pct}%)[/dim]", id="modal-footer-right")
 
@@ -215,10 +327,8 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
             content = self._render_info_content()
             self.query_one("#context-info-content", Static).update(content)
 
-            sys_tokens = self._estimate_tokens(self.system_prompt)
-            pinned_tokens = sum(self._estimate_tokens(c) for c in self.pinned_files.values())
-            msg_tokens = sum(self._estimate_tokens(str(m.get("content", ""))) for m in self.messages)
-            total_used = sys_tokens + pinned_tokens + msg_tokens
+            bd = self._compute_breakdown()
+            total_used = bd["total_used"]
             pct = min(100, int((total_used / max(1, self.max_context)) * 100))
 
             self.query_one("#modal-footer-right", Static).update(
@@ -262,6 +372,25 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
                     self._toggle_file_pin(tree.cursor_node.data.path)
         except Exception:
             pass
+
+    def action_unpin_all(self) -> None:
+        self.pinned_files.clear()
+        try:
+            tree = self.query_one(ContextDirectoryTree)
+            tree.pinned = set()
+            tree.refresh()
+        except Exception:
+            pass
+        self._update_display()
+
+    def action_compact_now(self) -> None:
+        app = getattr(self, "app", None)
+        self.dismiss(self.pinned_files)
+        if app and hasattr(app, "_cmd_compact"):
+            try:
+                app.call_after_refresh(app._cmd_compact)
+            except Exception:
+                pass
 
     def action_dismiss_modal(self) -> None:
         self.dismiss(self.pinned_files)

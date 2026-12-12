@@ -17,6 +17,7 @@ from ...core.code_bridge import (
     get_cmdai_code_status,
     launch_cmdai_code_window,
     run_cmdai_code_headless,
+    send_to_cmdai_code,
 )
 from ...core.settings import get_settings
 
@@ -102,14 +103,23 @@ class CodeBridgeModal(ModalScreen[Optional[Dict[str, Any]]]):
         ol.clear_options()
 
         if st["installed"]:
+            wd_now = self.query_one("#cb-workdir", Input).value.strip() or self.default_workdir
+            live = send_to_cmdai_code(workdir=wd_now, action="status")
+            win_str = "[#7ee787]Window Open[/]" if live.get("window_open") else "[dim]Window Closed[/]"
+            mode_str = live.get("agent_mode") or "auto"
+            mod_str = live.get("model") or "-"
+            ctx_pct = live.get("context_pct", 0)
+            mod_files = live.get("modified_files") or []
+            pend_str = "  [#d29922]● Pending Approval[/]" if live.get("pending_approval") else ""
             recent = st.get("recent_sessions") or []
             recent_txt = ""
             if recent:
                 top_titles = ", ".join(s.get("title", "Untitled")[:28] for s in recent[:3])
                 recent_txt = f"\nRecent Sessions: [dim]{top_titles}[/]"
             status_w.update(
-                f"Status: [#7ee787]● Connected[/]    Path: [b #e6edf3]{st['script_path']}[/]\n"
-                f"Python: [dim]{st['python_bin']}[/]{recent_txt}"
+                f"Status: [#7ee787]● Connected[/]  ({win_str}){pend_str}\n"
+                f"Mode: [b #58a6ff]{mode_str}[/]  ·  Model: [b]{mod_str}[/]  ·  Context: {ctx_pct}%  ·  Modified: {len(mod_files)}\n"
+                f"Path: [dim]{st['script_path']}[/]{recent_txt}"
             )
         else:
             status_w.update(
@@ -118,9 +128,19 @@ class CodeBridgeModal(ModalScreen[Optional[Dict[str, Any]]]):
             )
             ol.add_option(Option("[b #7ee787]Install Latest CMDAI-CODE from GitHub[/]", id="install_code"))
 
-        ol.add_option(Option("[b #7ee787]Run Task in CMDAI-CODE (Headless JSON)[/]", id="run_headless"))
+        ol.add_option(Option("[b #7ee787]Run Task in Bridged CMDAI-CODE Window[/]", id="run_live"))
+        ol.add_option(Option("Run Task Headless (JSON)", id="run_headless"))
         ol.add_option(Option("Continue Last CMDAI-CODE Session (--continue)", id="run_continue"))
         ol.add_option(Option("Open CMDAI-CODE Interactive Terminal", id="open_terminal"))
+        ol.add_option(Option("Switch Mode → auto / plan / code", id="cycle_mode"))
+        ol.add_option(Option("Select Model for CMDAI-CODE...", id="select_model"))
+        ol.add_option(Option("Approve Pending Changes", id="approve"))
+        ol.add_option(Option("Reject & Revert Pending Changes", id="reject"))
+        ol.add_option(Option("Run /verify in CMDAI-CODE", id="verify"))
+        ol.add_option(Option("Run /test in CMDAI-CODE", id="test"))
+        ol.add_option(Option("Inspect Git Diff (get_diff)", id="get_diff"))
+        ol.add_option(Option("Interrupt Active Generation", id="interrupt"))
+        ol.add_option(Option("Close Bridged Window", id="close_window"))
         ol.add_option(Option("Set Custom CMDAI-CODE cmdai.py Path...", id="set_path"))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
@@ -149,7 +169,13 @@ class CodeBridgeModal(ModalScreen[Optional[Dict[str, Any]]]):
             )
             return
 
-        if act in ("run_headless", "run_continue"):
+        if act == "run_live":
+            if not task:
+                self.app.notify("Enter a coding task description first.", severity="warning", timeout=2.5)
+                self.query_one("#cb-task", Input).focus()
+                return
+            self._start_bridge_action("run", task, workdir)
+        elif act in ("run_headless", "run_continue"):
             if not task:
                 self.app.notify("Enter a coding task description first.", severity="warning", timeout=2.5)
                 self.query_one("#cb-task", Input).focus()
@@ -161,6 +187,27 @@ class CodeBridgeModal(ModalScreen[Optional[Dict[str, Any]]]):
                 self.app.notify(f"Opened CMDAI-CODE window (PID {res.get('pid')}).", timeout=3.0)
             else:
                 self.app.notify(f"Launch failed: {res.get('error')}", severity="error", timeout=4.0)
+        elif act == "cycle_mode":
+            cur = str(send_to_cmdai_code(workdir=workdir, action="status").get("agent_mode") or "auto")
+            order = ["auto", "plan", "code"]
+            nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+            self._start_bridge_action("set_mode", nxt, workdir, mode=nxt)
+        elif act == "select_model":
+            from .models import ModelSelectModal
+            st_live = send_to_cmdai_code(workdir=workdir, action="status")
+            cur_p = str(st_live.get("provider") or "")
+            cur_m = str(st_live.get("model") or "")
+
+            def _on_mod_picked(res: Any) -> None:
+                if isinstance(res, tuple) and len(res) == 2:
+                    p_sel, m_sel = str(res[0] or ""), str(res[1] or "")
+                    if m_sel:
+                        self._start_bridge_action("set_model", m_sel, workdir, provider=p_sel, model=m_sel)
+
+            self.app.push_screen(ModelSelectModal(current_provider=cur_p, current_model=cur_m), _on_mod_picked)
+        elif act in ("approve", "reject", "verify", "test", "get_diff", "interrupt", "close_window"):
+            bridge_act = "close" if act == "close_window" else act
+            self._start_bridge_action(bridge_act, task, workdir)
         elif act == "set_path":
             p_in = self.query_one("#cb-path-input", Input)
             p_in.add_class("visible")
@@ -180,6 +227,30 @@ class CodeBridgeModal(ModalScreen[Optional[Dict[str, Any]]]):
             self.query_one("#modal-list", OptionList).focus()
         elif event.input.id == "cb-task":
             self.query_one("#modal-list", OptionList).focus()
+
+    def _start_bridge_action(self, action: str, task: str, workdir: str, mode: str = "", provider: str = "", model: str = "") -> None:
+        self._busy = True
+        out_w = self.query_one("#cb-output", Static)
+        out_w.add_class("visible")
+        out_w.update(f"[#58a6ff]Executing '{action}' in CMDAI-CODE...[/]")
+
+        def _worker() -> None:
+            res = send_to_cmdai_code(task=task, workdir=workdir, action=action, mode=mode, provider=provider, model=model)
+            self.app.call_from_thread(self._finish_bridge_action, res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_bridge_action(self, res: Dict[str, Any]) -> None:
+        self._busy = False
+        self._refresh_status()
+        out_w = self.query_one("#cb-output", Static)
+        out_w.add_class("visible")
+        if res.get("ok"):
+            body = (res.get("diff") or res.get("response") or "Done").strip()
+            preview = body[:1000] + ("..." if len(body) > 1000 else "")
+            out_w.update(f"[#7ee787]OK ({res.get('action', '')})[/]\n{preview}")
+        else:
+            out_w.update(f"[#f85149]Error:[/] {res.get('error') or 'Unknown failure'}")
 
     def _start_headless(self, task: str, workdir: str, continue_session: bool = False) -> None:
         self._busy = True

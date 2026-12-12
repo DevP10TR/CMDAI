@@ -1324,8 +1324,20 @@ class AgentRunner:
                 if act in ("run", "command") and task_txt:
                     act, task_txt = _enrich_cmdai_code_prompt(task_txt, act, target_wd)
                 mode_arg = str(args.get("mode") or "").strip().lower()
+                model_arg = str(args.get("model") or "").strip()
+                provider_arg = str(args.get("provider") or "").strip()
+                thinking_arg = str(args.get("thinking") or "").strip().lower()
+                session_arg = str(args.get("session_id") or "").strip()
+                subcmd_arg = str(args.get("subcommand") or "").strip()
                 new_sess = str(args.get("new_session") or "").lower() in ("true", "1", "yes")
-                summary_lbl = f"{act}: {task_txt[:55]} ({target_wd})" if task_txt else f"{act} ({target_wd})"
+                if act == "set_mode":
+                    summary_lbl = f"set_mode: {mode_arg or task_txt[:20]} ({target_wd})"
+                elif act in ("set_model", "set_provider"):
+                    summary_lbl = f"{act}: {model_arg or provider_arg} ({target_wd})"
+                elif act == "set_thinking":
+                    summary_lbl = f"set_thinking: {thinking_arg or task_txt[:15]} ({target_wd})"
+                else:
+                    summary_lbl = f"{act} ({target_wd})"
                 if notify and self.on_tool_start:
                     self.on_tool_start("cmdai_code", summary_lbl)
                 if not resolve_cmdai_code_script():
@@ -1347,6 +1359,45 @@ class AgentRunner:
                         if notify and self.on_tool_finish:
                             self.on_tool_finish("cmdai_code", summary_lbl, res)
                         return res
+
+                norm_wd_key = os.path.normcase(target_wd)
+                chosen_map = getattr(self, "_cmdai_code_chosen_models", None)
+                if not isinstance(chosen_map, dict):
+                    chosen_map = {}
+                    self._cmdai_code_chosen_models = chosen_map
+                if act == "run" and not model_arg and self.ask_handler and (new_sess or norm_wd_key not in chosen_map):
+                    try:
+                        from ..core.settings import get_settings as _get_s
+                        recent_entries = (_get_s().config.get("model_selector") or {}).get("recent") or []
+                    except Exception:
+                        recent_entries = []
+                    recent_opts: List[str] = []
+                    for ent in recent_entries:
+                        es = str(ent or "").strip()
+                        if "::" in es and not es.startswith("orchestrator::") and es not in recent_opts:
+                            recent_opts.append(es)
+                        if len(recent_opts) >= 5:
+                            break
+                    if recent_opts:
+                        ws_label = os.path.basename(target_wd.rstrip("\\/")) or target_wd
+                        q_opts = ["Keep current CMDAI-CODE model", *recent_opts]
+                        picked = str(self.ask_handler(
+                            f"Which model should CMDAI-CODE use for {ws_label}?",
+                            q_opts,
+                        ) or "").strip()
+                        if "::" in picked:
+                            p_pick, m_pick = picked.split("::", 1)
+                            provider_arg = p_pick.strip()
+                            model_arg = m_pick.strip()
+                            chosen_map[norm_wd_key] = (provider_arg, model_arg)
+                            send_to_cmdai_code(
+                                workdir=target_wd,
+                                action="set_model",
+                                provider=provider_arg,
+                                model=model_arg,
+                            )
+                        else:
+                            chosen_map[norm_wd_key] = ("", "")
 
                 def _llm_decide(q: str, opts: List[str]) -> str:
                     if str(q or "").startswith("Allow agent to execute "):
@@ -1405,6 +1456,11 @@ class AgentRunner:
                     mode=mode_arg,
                     new_session=new_sess,
                     decision_handler=_cmdai_decision_handler,
+                    model=model_arg,
+                    provider=provider_arg,
+                    thinking=thinking_arg,
+                    session_id=session_arg,
+                    subcommand=subcmd_arg,
                 )
                 res = {
                     "success": bool(r.get("ok")),
@@ -1414,16 +1470,22 @@ class AgentRunner:
                     "continued": r.get("continued", False),
                     "session_id": r.get("session_id") or r.get("active_session_id", ""),
                     "agent_mode": r.get("agent_mode", mode_arg or "auto"),
+                    "provider": r.get("provider", ""),
+                    "model": r.get("model", ""),
+                    "thinking_level": r.get("thinking_level", ""),
+                    "context_pct": r.get("context_pct", 0),
                     "response": r.get("response", ""),
                     "tool_calls": r.get("tool_calls", []),
                     "todo_list": r.get("todo_list", []),
                     "modified_files": r.get("modified_files", []),
+                    "active_subagents": r.get("active_subagents", []),
                     "pending_approval": bool(r.get("pending_approval", False)),
                     "decisions": r.get("decisions", []),
                     "workdir": r.get("workdir", target_wd),
                 }
-                if "installed" in r:
-                    res["installed"] = r["installed"]
+                for extra_k in ("installed", "diff_stat", "diff", "sessions", "path"):
+                    if extra_k in r:
+                        res[extra_k] = r[extra_k]
                 if not r.get("ok") and r.get("error"):
                     res["error"] = r["error"]
                 if notify and self.on_tool_finish:
@@ -2061,3 +2123,33 @@ def get_agent_system_prompt(workdir: str = ".", mode: str = "auto", vision: bool
         f"{directives_block}"
         f"{extra_rules}"
     )
+
+
+def _estimate_rule_tokens(text: str) -> int:
+    """Approximate token count (~4 chars/token) for rule budgeting."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return 0
+    return max(1, len(cleaned) // 4)
+
+
+def inspect_project_rules(workdir: str = ".") -> Dict[str, Any]:
+    """Return metadata, content, and token count for the project's AGENTS.md."""
+    abs_work = os.path.abspath(workdir or ".")
+    agents_path = os.path.join(abs_work, "AGENTS.md")
+    exists = os.path.isfile(agents_path)
+    content = ""
+    if exists:
+        try:
+            with open(agents_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except Exception:
+            content = ""
+    return {
+        "workdir": abs_work,
+        "path": agents_path,
+        "exists": exists,
+        "content": content,
+        "chars": len(content),
+        "tokens": _estimate_rule_tokens(content),
+    }

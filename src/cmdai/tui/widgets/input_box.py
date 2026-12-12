@@ -57,7 +57,7 @@ class AutoExpandingInput(TextArea):
             return self.text_area
 
     _SHARED_HISTORY: List[str] = []
-    _HISTORY_FILE: str = os.path.join(os.path.expanduser("~"), ".cmdai_app_prompt_history.json")
+    _HISTORY_FILE: str = os.path.join(os.path.expanduser("~"), ".cmdai_prompt_history.json")
 
     @classmethod
     def _load_history(cls) -> None:
@@ -122,7 +122,7 @@ class AutoExpandingInput(TextArea):
 
         badge_pattern = re.compile(r"(\[pasted \d+ lines(?: #\d+)?\]|\[image \d+\])")
         mention_pattern = re.compile(r"(@[a-zA-Z0-9_\-\./\\]+)")
-        badge_style = Style(color="#ffffff", bgcolor="#0969da", bold=True)
+        badge_style = Style(color="#79c0ff", bgcolor="#1f3a5f", bold=True)
         image_badge_style = badge_style
         mention_style = Style(color="#58a6ff", bold=True)
 
@@ -143,6 +143,27 @@ class AutoExpandingInput(TextArea):
                     if badge_pattern.match(part):
                         st = image_badge_style if part.startswith("[image ") else badge_style
                         new_segments.append(Segment(part, st))
+                        modified = True
+                    else:
+                        if "@" in part:
+                            m_parts = mention_pattern.split(part)
+                            for mp in m_parts:
+                                if not mp:
+                                    continue
+                                if mention_pattern.match(mp):
+                                    new_segments.append(Segment(mp, mention_style))
+                                    modified = True
+                                else:
+                                    new_segments.append(Segment(mp, seg.style))
+                        else:
+                            new_segments.append(Segment(part, seg.style))
+            elif "@" in text:
+                parts = mention_pattern.split(text)
+                for part in parts:
+                    if not part:
+                        continue
+                    if mention_pattern.match(part):
+                        new_segments.append(Segment(part, mention_style))
                         modified = True
                     else:
                         new_segments.append(Segment(part, seg.style))
@@ -292,7 +313,14 @@ class AutoExpandingInput(TextArea):
                             app._hint_on_input_changed(self)
                         return
 
-        if key_name in ("shift+tab", "backtab"):
+        if app and hasattr(app, "is_keybind_key"):
+            if app.is_keybind_key("cycle_mode", key_name):
+                event.prevent_default()
+                event.stop()
+                if hasattr(app, "cycle_mode"):
+                    app.cycle_mode()
+                return
+        elif key_name in ("shift+tab", "backtab"):
             event.prevent_default()
             event.stop()
             if app and hasattr(app, "cycle_mode"):
@@ -300,11 +328,19 @@ class AutoExpandingInput(TextArea):
             return
 
         if key_name == "tab" and not hints_active and not self.text.strip():
-            event.prevent_default()
-            event.stop()
-            if app and hasattr(app, "cycle_mode"):
-                app.cycle_mode()
-            return
+            bound_mode = None
+            if app and hasattr(app, "settings"):
+                try:
+                    from ...core.keybinds import get_effective_keybinds
+                    bound_mode = get_effective_keybinds(app.settings).get("cycle_mode")
+                except Exception:
+                    bound_mode = None
+            if bound_mode != "none":
+                event.prevent_default()
+                event.stop()
+                if app and hasattr(app, "cycle_mode"):
+                    app.cycle_mode()
+                return
 
         if not hints_active:
             if key_name == "up":
@@ -426,7 +462,10 @@ class AutoExpandingInput(TextArea):
         total_lines = 0
         for line in self.text.split("\n"):
             total_lines += max(1, (len(line) // max(1, width - 4)) + 1)
-        self.styles.height = max(3, min(8, total_lines + 2))
+        want_h = max(3, min(8, total_lines + 2))
+        if getattr(self, "_last_auto_h", None) != want_h:
+            self._last_auto_h = want_h
+            self.styles.height = want_h
 
 
 class HintRow(Static):
@@ -581,10 +620,16 @@ class ApprovalBar(Horizontal):
         except Exception:
             pass
         self.styles.display = "block"
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "_sync_dock_bar_visibility"):
+            app._sync_dock_bar_visibility()
 
     def hide_request(self) -> None:
         self.pending_details = None
         self.styles.display = "none"
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "_sync_dock_bar_visibility"):
+            app._sync_dock_bar_visibility()
 
     @on(events.Click, "#approval-btn-approve")
     def on_approve_click(self) -> None:
@@ -597,6 +642,132 @@ class ApprovalBar(Horizontal):
     @on(events.Click, "#approval-info")
     def on_info_click(self) -> None:
         self.post_message(self.ActionSelected("diff", self.pending_details))
+
+
+class QueueBar(Horizontal):
+    """Queued-prompt bar displayed in 1 clean line above the TUI input card (`● QUEUE`)."""
+
+    DEFAULT_CSS = """
+    QueueBar {
+        width: 100%;
+        height: auto;
+        background: #161b22;
+        border: none;
+        border-bottom: solid #21262d;
+        padding: 0 1;
+        margin: 0;
+        display: none;
+        align-vertical: middle;
+    }
+    #queue-info {
+        width: 1fr;
+        height: 1;
+        overflow: hidden;
+        content-align: left middle;
+        padding: 0;
+        color: #e6edf3;
+    }
+    #queue-info:hover {
+        color: #ffffff;
+    }
+    #queue-actions {
+        width: auto;
+        height: 1;
+        align-vertical: middle;
+    }
+    .queue-btn {
+        width: auto;
+        margin-left: 1;
+        min-width: 9;
+        height: 1;
+        border: none !important;
+        padding: 0 1;
+        content-align: center middle;
+        text-style: bold;
+    }
+    #queue-btn-send {
+        background: #1b3826;
+        color: #7ee787;
+    }
+    #queue-btn-send:hover {
+        background: #234730;
+        color: #ffffff;
+    }
+    #queue-btn-edit {
+        background: #1c2430;
+        color: #79c0ff;
+    }
+    #queue-btn-edit:hover {
+        background: #253449;
+        color: #ffffff;
+    }
+    #queue-btn-remove {
+        background: #3a1d20;
+        color: #f85149;
+    }
+    #queue-btn-remove:hover {
+        background: #4d2529;
+        color: #ffffff;
+    }
+    """
+
+    class ActionSelected(events.Message):
+        def __init__(self, action: str) -> None:
+            super().__init__()
+            self.action = action
+
+    def __init__(self, **kwargs):
+        classes = kwargs.pop("classes", "")
+        classes = f"queue-bar {classes}".strip()
+        super().__init__(classes=classes, **kwargs)
+        self.label_widget = _ActionStatic("", id="queue-info")
+
+    def compose(self):
+        yield self.label_widget
+        with Horizontal(id="queue-actions"):
+            yield _ActionStatic("Send", id="queue-btn-send", classes="queue-btn")
+            yield _ActionStatic("Edit", id="queue-btn-edit", classes="queue-btn")
+            yield _ActionStatic("Remove", id="queue-btn-remove", classes="queue-btn")
+
+    def update_queue(self, items: List[str]) -> None:
+        if not items:
+            self.label_widget.update("")
+            self.styles.display = "none"
+            return
+        from rich.markup import escape as _escape_markup
+
+        first_line = " ".join(str(items[0] or "").split())
+        if len(first_line) > 46:
+            first_line = first_line[:43] + "..."
+        cnt = len(items)
+        escaped = _escape_markup(first_line)
+        if cnt == 1:
+            self.label_widget.update(
+                f"[b #58a6ff]● QUEUE:[/] [bold white]{escaped}[/] "
+                f"[dim](waiting for turn · click to edit)[/]"
+            )
+        else:
+            self.label_widget.update(
+                f"[b #58a6ff]● QUEUE ({cnt}):[/] [bold white]{escaped}[/] "
+                f"[dim](+{cnt - 1} more · click to edit)[/]"
+            )
+        self.styles.display = "block"
+
+    @on(events.Click, "#queue-info")
+    def on_info_click(self) -> None:
+        self.post_message(self.ActionSelected("edit"))
+
+    @on(events.Click, "#queue-btn-send")
+    def on_send_click(self) -> None:
+        self.post_message(self.ActionSelected("send"))
+
+    @on(events.Click, "#queue-btn-edit")
+    def on_edit_click(self) -> None:
+        self.post_message(self.ActionSelected("edit"))
+
+    @on(events.Click, "#queue-btn-remove")
+    def on_remove_click(self) -> None:
+        self.post_message(self.ActionSelected("remove"))
 
 
 class ApprovalDiffPreview(VerticalScroll):

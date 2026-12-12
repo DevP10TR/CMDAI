@@ -2,8 +2,17 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from .path_utils import normalize_separators
+
+
+_SESSION_META_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_DISK_INDEX_LOADED_DIRS: set[str] = set()
+_MIGRATED_PAIRS: set[Tuple[str, str]] = set()
+_INDEX_LOCK = threading.Lock()
 
 
 def clean_title_from_prompt(prompt: str) -> str:
@@ -129,15 +138,190 @@ class SessionManager:
         else:
             self.project_dir = os.path.abspath(os.getcwd())
 
-        self.conversations_dir = (
-            os.path.abspath(conversations_dir) if conversations_dir else self.repo_sessions_dir
-        )
+        self.conversations_dir = self.repo_sessions_dir
         os.makedirs(self.conversations_dir, exist_ok=True)
+        self._migrate_project_sessions()
+
+    def _migrate_project_sessions(self) -> None:
+        try:
+            legacy = os.path.join(self.project_dir, "app", "sessions")
+            pair = (os.path.normcase(os.path.abspath(legacy)), os.path.normcase(os.path.abspath(self.repo_sessions_dir)))
+            if pair in _MIGRATED_PAIRS:
+                return
+            _MIGRATED_PAIRS.add(pair)
+            if pair[0] == pair[1]:
+                return
+            if not os.path.isdir(legacy):
+                return
+            for fname in os.listdir(legacy):
+                if not fname.endswith(".json"):
+                    continue
+                src = os.path.join(legacy, fname)
+                dst = os.path.join(self.repo_sessions_dir, fname)
+                if not os.path.exists(dst):
+                    try:
+                        shutil.copy2(src, dst)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _index_file_path(self) -> str:
+        return os.path.join(self.repo_sessions_dir, ".sessions_index.json")
+
+    def _ensure_disk_index_loaded(self) -> None:
+        key = os.path.normcase(os.path.abspath(self.repo_sessions_dir))
+        with _INDEX_LOCK:
+            if key in _DISK_INDEX_LOADED_DIRS:
+                return
+            _DISK_INDEX_LOADED_DIRS.add(key)
+            idx_path = self._index_file_path()
+            if not os.path.isfile(idx_path):
+                return
+            try:
+                with open(idx_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(v, dict) and isinstance(v.get("meta"), dict):
+                            mtime_ns = int(v.get("mtime_ns") or 0)
+                            size = int(v.get("size") or 0)
+                            _SESSION_META_CACHE[k] = (mtime_ns, size, v["meta"])
+            except Exception:
+                pass
+
+    def _persist_disk_index(self) -> None:
+        idx_path = self._index_file_path()
+        tmp_path = idx_path + ".tmp"
+        try:
+            with _INDEX_LOCK:
+                payload = {
+                    k: {"mtime_ns": mtime_ns, "size": size, "meta": meta}
+                    for k, (mtime_ns, size, meta) in _SESSION_META_CACHE.items()
+                }
+            os.makedirs(self.repo_sessions_dir, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, idx_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+
+    def _invalidate_cache_for_id(self, session_id: str) -> None:
+        sid = str(session_id or "").strip()
+        bare_id = sid[len("session_"):] if sid.startswith("session_") else sid
+        with _INDEX_LOCK:
+            to_del = [
+                k for k, (_, _, meta) in _SESSION_META_CACHE.items()
+                if meta.get("id") in (sid, bare_id)
+            ]
+            for k in to_del:
+                _SESSION_META_CACHE.pop(k, None)
+
+    def _extract_meta_from_data(self, fpath: str, sid: str, mtime: float, data: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(data, list):
+            msg_count = len(data)
+            first_u = next((str(m.get("content", "")) for m in data if isinstance(m, dict) and m.get("role") == "user"), "")
+            title = clean_title_from_prompt(first_u) or sid.replace("_", " ").title()
+            created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
+            last_written_ts = mtime if msg_count > 0 else 0.0
+            last_written_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)) if msg_count > 0 else ""
+            updated_ts = mtime
+            directory = ""
+            model_id = ""
+            total_toks = 0
+        elif isinstance(data, dict):
+            msg_count = len(data.get("messages") or [])
+            title = data.get("title", "")
+            bad_titles = ("new session", "untitled", "untitled session", "session", "tool", "mock", "tool mock")
+            if not title or title.strip().lower() in bad_titles or title.startswith("Session session_") or "API key required" in str(title):
+                first_u = next((str(m.get("content", "")) for m in (data.get("messages") or [])
+                                if isinstance(m, dict) and m.get("role") == "user"), "")
+                derived = clean_title_from_prompt(first_u)
+                title = derived if derived else (title or sid)
+            created_at = data.get("created_at") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
+            last_written_ts = data.get("last_written_ts")
+            last_written_at = data.get("last_written_at")
+            if last_written_ts is None:
+                if msg_count > 0:
+                    c_str = data.get("created_at") or ""
+                    c_ts = None
+                    if c_str:
+                        try:
+                            c_ts = time.mktime(time.strptime(c_str[:19], "%Y-%m-%d %H:%M:%S"))
+                        except Exception:
+                            c_ts = None
+                    last_written_ts = c_ts or data.get("updated_ts") or mtime
+                    last_written_at = c_str or data.get("updated_at") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_written_ts))
+                else:
+                    last_written_ts = 0.0
+                    last_written_at = ""
+            updated_ts = float(last_written_ts) if last_written_ts else (data.get("updated_ts") or mtime)
+            directory = normalize_separators(data.get("directory", ""))
+            model_id = data.get("model_id", "")
+            tokens_dict = data.get("tokens") or {}
+            stats_dict = data.get("stats") or {}
+            total_toks = tokens_dict.get("total") or ((stats_dict.get("tokens_in", 0) or 0) + (stats_dict.get("tokens_out", 0) or 0))
+        else:
+            return None
+
+        if not directory:
+            if fpath.startswith(self.repo_sessions_dir):
+                directory = self.repo_root
+            else:
+                parent_dir = os.path.dirname(fpath)
+                if os.path.basename(parent_dir).lower() == "sessions":
+                    p2 = os.path.dirname(parent_dir)
+                    directory = os.path.dirname(p2) if os.path.basename(p2).lower() == "app" else p2
+                else:
+                    directory = self.project_dir
+
+        if last_written_at and len(last_written_at) >= 16:
+            display_date = last_written_at[:16]
+        elif last_written_ts and float(last_written_ts) > 0:
+            display_date = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last_written_ts)))
+        else:
+            display_date = "—"
+
+        return {
+            "id": sid,
+            "title": title,
+            "created_at": created_at,
+            "updated_ts": updated_ts,
+            "last_written_ts": float(last_written_ts or 0),
+            "last_written_at": last_written_at or "",
+            "display_date": display_date,
+            "directory": directory,
+            "dir_name": os.path.basename(directory) if directory else "",
+            "model_id": model_id,
+            "tokens": total_toks,
+            "tokens_str": format_tokens(total_toks),
+            "message_count": msg_count,
+        }
 
     def _get_candidate_dirs(self) -> List[str]:
-        if os.path.exists(self.conversations_dir):
-            return [self.conversations_dir]
-        return []
+        dirs = [
+            self.repo_sessions_dir,
+            os.path.join(self.project_dir, "app", "sessions") if getattr(self, "project_dir", "") else "",
+            r"E:\CMDAI-CODE\app\sessions",
+            r"D:\CMDAI CODE\app\sessions",
+            os.path.join(os.path.expanduser("~"), ".cmdai", "sessions"),
+            os.path.join(os.path.expanduser("~"), ".cmdai_code", "sessions"),
+            os.path.join(os.path.expanduser("~"), ".cmdai_code"),
+            os.path.join(os.path.expanduser("~"), ".cmdai"),
+        ]
+        out: List[str] = []
+        seen_d = set()
+        for d in dirs:
+            if d and os.path.exists(d):
+                ad = os.path.normcase(os.path.abspath(d))
+                if ad not in seen_d:
+                    seen_d.add(ad)
+                    out.append(d)
+        return out
 
     def save_session(
         self,
@@ -275,6 +459,23 @@ class SessionManager:
                 except Exception:
                     pass
             os.replace(temp_path, target_path)
+            try:
+                st = os.stat(target_path)
+                meta = self._extract_meta_from_data(target_path, session_id, st.st_mtime, data)
+                if meta is not None:
+                    norm_p = os.path.normcase(os.path.abspath(target_path))
+                    with _INDEX_LOCK:
+                        _SESSION_META_CACHE[norm_p] = (int(st.st_mtime_ns), int(st.st_size), meta)
+            except Exception:
+                pass
+            try:
+                user_sdir = os.path.join(os.path.expanduser("~"), ".cmdai", "sessions")
+                os.makedirs(user_sdir, exist_ok=True)
+                mirror_path = os.path.join(user_sdir, f"{session_id}.json")
+                if os.path.normcase(os.path.abspath(mirror_path)) != os.path.normcase(os.path.abspath(target_path)):
+                    shutil.copy2(target_path, mirror_path)
+            except Exception:
+                pass
             return True
         except Exception:
             try:
@@ -285,18 +486,26 @@ class SessionManager:
             return False
 
     def list_sessions(self, current_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._ensure_disk_index_loaded()
         sessions = []
         seen_ids = set()
+        seen_paths: set[str] = set()
+        dirty = False
         active_dir = os.path.abspath(current_dir or self.project_dir) if (current_dir or self.project_dir) else ""
+        active_dir_low = active_dir.lower() if active_dir else ""
 
         for s_dir in self._get_candidate_dirs():
             try:
-                entries = sorted(os.listdir(s_dir), reverse=True)
+                with os.scandir(s_dir) as it:
+                    entries = sorted(
+                        (e for e in it if e.name.endswith(".json") and not e.name.startswith(".")),
+                        key=lambda e: e.name,
+                        reverse=True,
+                    )
             except Exception:
                 continue
-            for fname in entries:
-                if not fname.endswith(".json") or fname.startswith("."):
-                    continue
+            for entry in entries:
+                fname = entry.name
                 if fname in ("state.json", "state_session.json") or fname.endswith("_state.json"):
                     continue
                 if fname.startswith("session_") and fname.endswith("_history.json"):
@@ -307,98 +516,47 @@ class SessionManager:
                     continue
                 seen_ids.add(sid)
                 try:
-                    fpath = os.path.join(s_dir, fname)
-                    with open(fpath, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    
-                    mtime = os.path.getmtime(fpath)
-                    if isinstance(data, list):
-                        msg_count = len(data)
-                        first_u = next((str(m.get("content", "")) for m in data if isinstance(m, dict) and m.get("role") == "user"), "")
-                        title = clean_title_from_prompt(first_u) or sid.replace("_", " ").title()
-                        created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
-                        last_written_ts = mtime if msg_count > 0 else 0.0
-                        last_written_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)) if msg_count > 0 else ""
-                        updated_ts = mtime
-                        directory = ""
-                        model_id = ""
-                        total_toks = 0
-                    elif isinstance(data, dict):
-                        msg_count = len(data.get("messages") or [])
-                        title = data.get("title", "")
-                        bad_titles = ("new session", "untitled", "untitled session", "session", "tool", "mock", "tool mock")
-                        if not title or title.strip().lower() in bad_titles or title.startswith("Session session_") or "API key required" in str(title):
-                            first_u = next((str(m.get("content", "")) for m in (data.get("messages") or [])
-                                            if isinstance(m, dict) and m.get("role") == "user"), "")
-                            derived = clean_title_from_prompt(first_u)
-                            title = derived if derived else (title or sid)
-                        created_at = data.get("created_at") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
-                        last_written_ts = data.get("last_written_ts")
-                        last_written_at = data.get("last_written_at")
-                        if last_written_ts is None:
-                            if msg_count > 0:
-                                c_str = data.get("created_at") or ""
-                                c_ts = None
-                                if c_str:
-                                    try:
-                                        c_ts = time.mktime(time.strptime(c_str[:19], "%Y-%m-%d %H:%M:%S"))
-                                    except Exception:
-                                        c_ts = None
-                                last_written_ts = c_ts or data.get("updated_ts") or mtime
-                                last_written_at = c_str or data.get("updated_at") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_written_ts))
-                            else:
-                                last_written_ts = 0.0
-                                last_written_at = ""
-                        updated_ts = float(last_written_ts) if last_written_ts else (data.get("updated_ts") or mtime)
-                        directory = data.get("directory", "")
-                        model_id = data.get("model_id", "")
-                        tokens_dict = data.get("tokens") or {}
-                        stats_dict = data.get("stats") or {}
-                        total_toks = tokens_dict.get("total") or ((stats_dict.get("tokens_in", 0) or 0) + (stats_dict.get("tokens_out", 0) or 0))
+                    fpath = entry.path
+                    norm_p = os.path.normcase(os.path.abspath(fpath))
+                    seen_paths.add(norm_p)
+                    st = entry.stat()
+                    mtime_ns = int(st.st_mtime_ns)
+                    fsize = int(st.st_size)
+
+                    cached = _SESSION_META_CACHE.get(norm_p)
+                    if cached is not None and cached[0] == mtime_ns and cached[1] == fsize:
+                        base_meta = cached[2]
                     else:
-                        continue
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        base_meta = self._extract_meta_from_data(fpath, sid, st.st_mtime, data)
+                        if base_meta is None:
+                            continue
+                        with _INDEX_LOCK:
+                            _SESSION_META_CACHE[norm_p] = (mtime_ns, fsize, base_meta)
+                        dirty = True
 
-                    if not directory:
-                        if fpath.startswith(self.repo_sessions_dir):
-                            directory = self.repo_root
-                        else:
-                            parent_dir = os.path.dirname(fpath)
-                            if os.path.basename(parent_dir).lower() == "sessions":
-                                p2 = os.path.dirname(parent_dir)
-                                directory = os.path.dirname(p2) if os.path.basename(p2).lower() == "app" else p2
-                            else:
-                                directory = self.project_dir
-
+                    item = dict(base_meta)
+                    directory = str(item.get("directory") or "")
                     dir_abs = os.path.abspath(directory) if directory else ""
-                    is_current = bool(active_dir and dir_abs and active_dir.lower() == dir_abs.lower())
-                    dir_name = os.path.basename(directory) if directory else ""
-
-                    if last_written_at and len(last_written_at) >= 16:
-                        display_date = last_written_at[:16]
-                    elif last_written_ts and float(last_written_ts) > 0:
-                        display_date = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last_written_ts)))
-                    else:
-                        display_date = "—"
-
-                    sessions.append({
-                        "id": sid,
-                        "title": title,
-                        "created_at": created_at,
-                        "updated_ts": updated_ts,
-                        "last_written_ts": float(last_written_ts or 0),
-                        "last_written_at": last_written_at or "",
-                        "display_date": display_date,
-                        "relative_time": format_relative_time(last_written_ts if float(last_written_ts or 0) > 0 else updated_ts),
-                        "directory": directory,
-                        "dir_name": dir_name,
-                        "is_current_dir": is_current,
-                        "model_id": model_id,
-                        "tokens": total_toks,
-                        "tokens_str": format_tokens(total_toks),
-                        "message_count": msg_count,
-                    })
+                    item["is_current_dir"] = bool(active_dir_low and dir_abs and active_dir_low == dir_abs.lower())
+                    lw_ts = float(item.get("last_written_ts") or 0)
+                    upd_ts = float(item.get("updated_ts") or 0)
+                    item["relative_time"] = format_relative_time(lw_ts if lw_ts > 0 else upd_ts)
+                    sessions.append(item)
                 except Exception:
                     pass
+
+        # Prune deleted files from cache if needed
+        with _INDEX_LOCK:
+            stale = [k for k in list(_SESSION_META_CACHE.keys()) if k not in seen_paths]
+            if stale:
+                for k in stale:
+                    _SESSION_META_CACHE.pop(k, None)
+                dirty = True
+
+        if dirty:
+            self._persist_disk_index()
 
         # Sorted chronologically by when something was actually written (newest content first)
         sessions.sort(key=lambda s: (
@@ -406,6 +564,59 @@ class SessionManager:
             -float(s.get("updated_ts", 0) or 0),
         ))
         return sessions
+
+    def rename_session(self, session_id: str, new_title: str) -> bool:
+        """Persist a custom user-defined title for a session across storage directories."""
+        sid = str(session_id or "").strip()
+        clean = " ".join(str(new_title or "").strip().splitlines()).strip()
+        if not sid or not clean:
+            return False
+
+        bare_id = sid[len("session_"):] if sid.startswith("session_") else sid
+        updated_any = False
+        for s_dir in self._get_candidate_dirs():
+            candidates = [
+                os.path.join(s_dir, f"{sid}.json"),
+                os.path.join(s_dir, f"{bare_id}.json"),
+                os.path.join(s_dir, f"session_{bare_id}.json"),
+            ]
+            for path in candidates:
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        raw = json.load(f)
+                    if isinstance(raw, list):
+                        mtime = os.path.getmtime(path)
+                        raw = {
+                            "id": sid,
+                            "title": clean,
+                            "named_by_model": True,
+                            "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                            "messages": raw,
+                            "stats": {},
+                        }
+                    elif isinstance(raw, dict):
+                        raw["title"] = clean
+                        raw["named_by_model"] = True
+                    else:
+                        continue
+                    tmp = path + ".rename.tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(raw, f, indent=2, ensure_ascii=False)
+                    os.replace(tmp, path)
+                    st = os.stat(path)
+                    meta = self._extract_meta_from_data(path, sid, st.st_mtime, raw)
+                    if meta is not None:
+                        norm_p = os.path.normcase(os.path.abspath(path))
+                        with _INDEX_LOCK:
+                            _SESSION_META_CACHE[norm_p] = (int(st.st_mtime_ns), int(st.st_size), meta)
+                    updated_any = True
+                except Exception:
+                    pass
+        if updated_any:
+            self._persist_disk_index()
+        return updated_any
 
     def load_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         sid = str(session_id or "").strip()
@@ -471,6 +682,9 @@ class SessionManager:
                         deleted = True
                     except Exception:
                         pass
+        if deleted:
+            self._invalidate_cache_for_id(sid)
+            self._persist_disk_index()
         return deleted
 
     def clear_all_sessions(self) -> int:
@@ -486,6 +700,9 @@ class SessionManager:
                             pass
             except Exception:
                 pass
+        with _INDEX_LOCK:
+            _SESSION_META_CACHE.clear()
+        self._persist_disk_index()
         return count
 
     def load_transcript(self, session_id: str) -> List[Dict[str, Any]]:
@@ -641,11 +858,14 @@ def transcript_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, A
                            else _tool_event(call["tool"], call["target"], empty))
             pending.clear()
 
-            out.append({
+            u_ev: Dict[str, Any] = {
                 "kind": "user",
                 "text": content,
-                "turn_id": int(m.get("turn_id") or 0)
-            })
+                "turn_id": int(m.get("turn_id") or 0),
+            }
+            if m.get("images") and isinstance(m.get("images"), list):
+                u_ev["images"] = list(m["images"])
+            out.append(u_ev)
             continue
 
         # 3. Role "assistant" (or system/other):
@@ -789,6 +1009,13 @@ AUTONOMOUS_NUDGE_PREFIXES = (
     "Nie zatrzymuj się na samej zapowiedzi",
     "Wywołaj teraz subagenta",
     "oraz przedstawić zwięzłe podsumowanie",
+    "Poprzednie wywołanie narzędzia zakończyło się błędem",
+    "Narzędzia zostały już wykonane.",
+    "Zakończyłeś fazę myślenia",
+    "[image question]",
+    "[vision:",
+    "[SYSTEM",
+    "[System",
 )
 
 def is_user_prompt_message(m: Dict[str, Any]) -> bool:
@@ -796,7 +1023,7 @@ def is_user_prompt_message(m: Dict[str, Any]) -> bool:
         return False
     if m.get("internal") or m.get("autonomous_nudge"):
         return False
-    c = str(m.get("content", "") or "")
+    c = str(m.get("content", "") or "").lstrip()
     if any(c.startswith(prefix) for prefix in AUTONOMOUS_NUDGE_PREFIXES):
         return False
     return not bool(_TOOL_RESPONSE_RE.match(c))

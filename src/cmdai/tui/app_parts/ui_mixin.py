@@ -335,6 +335,164 @@ class UIMixin:
             hero_right.styles.display = "none"
         except Exception:
             pass
+        self._update_bottom_token_bar()
+
+    @staticmethod
+    def _split_msg_chars(m: Dict[str, Any]) -> Tuple[int, int, int]:
+        """Return (non_tool_chars, tool_chars, think_chars) for one chat message."""
+        if not isinstance(m, dict):
+            return (len(str(m or "")), 0, 0)
+        role = str(m.get("role", "") or "").lower()
+        content = str(m.get("content", "") or "")
+        think = str(m.get("thinking", "") or m.get("reasoning_content", "") or "")
+        stripped = content.lstrip()
+        tool_chars = 0
+        non_tool_chars = 0
+        think_chars = len(think)
+        if role == "tool" or stripped.startswith(("[tool:", "<tool_response")):
+            tool_chars += len(content)
+        else:
+            non_tool_chars += len(content)
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        tool_chars += len(str(fn.get("name", "") or "")) + len(str(fn.get("arguments", "") or ""))
+                    else:
+                        tool_chars += len(str(tc))
+                else:
+                    tool_chars += len(str(tc or ""))
+        return (non_tool_chars, tool_chars, think_chars)
+
+    @staticmethod
+    def _msg_char_len(m: Dict[str, Any]) -> int:
+        nt, tc, th = UIMixin._split_msg_chars(m)
+        return nt + tc + th
+
+    def _update_bottom_token_bar(self, extra_draft_text: str = "", force: bool = False) -> None:
+        """Update the 1-row BottomStatusBar token counter & workdir without layout thrashing."""
+        if not force and not extra_draft_text:
+            now = time.time()
+            if now - float(getattr(self, "_last_tok_bar_call_ts", 0.0) or 0.0) < 0.2:
+                return
+            self._last_tok_bar_call_ts = now
+        try:
+            from ..widgets.status_bars import BottomStatusBar
+            bar = self.query_one("#bottom-status-bar", BottomStatusBar)
+        except Exception:
+            return
+        try:
+            ui_cfg = (self.settings.config.get("ui") or {}) if getattr(self, "settings", None) else {}
+            sess_cfg = (self.settings.config.get("session") or {}) if getattr(self, "settings", None) else {}
+            want_disp = "block" if bool(ui_cfg.get("show_bottom_token_bar", True)) else "none"
+            if bar.styles.display != want_disp:
+                bar.styles.display = want_disp
+            if want_disp == "none":
+                return
+
+            sys_str = str(getattr(self, "system_prompt", "") or "")
+            pinned = getattr(self, "pinned_files", {}) or {}
+            card = getattr(self, "_current_assistant_card", None)
+            w_msgs = getattr(card, "_worker_messages", None) if (card is not None and getattr(self, "is_generating", False)) else None
+            msgs = w_msgs if isinstance(w_msgs, list) and w_msgs else (getattr(self, "messages", []) or [])
+            last_msg_len = self._msg_char_len(msgs[-1]) if msgs else 0
+            cache_key = (id(msgs), len(msgs), last_msg_len, len(pinned), len(sys_str))
+            if getattr(self, "_tok_base_cache_key", None) != cache_key:
+                sys_t = max(0, len(sys_str) // 4)
+                pin_t = sum(max(0, len(str(v or "")) // 4) for v in pinned.values())
+                non_tool_chars = 0
+                tool_chars = 0
+                think_chars = 0
+                for m in msgs:
+                    nt, tc, th = self._split_msg_chars(m)
+                    non_tool_chars += nt
+                    tool_chars += tc
+                    think_chars += th
+                self._tok_base_cache_key = cache_key
+                self._tok_non_tool_tokens = sys_t + pin_t + (non_tool_chars // 4)
+                self._tok_msg_tool_tokens = tool_chars // 4
+                self._tok_msg_think_tokens = think_chars // 4
+
+            draft_t = max(0, len(str(extra_draft_text or "")) // 4)
+            live_stream_t = 0
+            if card is not None and getattr(self, "is_generating", False):
+                live_chars = len(str(getattr(card, "raw_text", "") or ""))
+                ltw = getattr(card, "live_tool_widget", None)
+                if ltw is not None and getattr(card, "generating_tool_name", ""):
+                    lt_txt = str(getattr(ltw, "live_text", "") or getattr(ltw, "_target_code", "") or "")
+                    live_chars += len(lt_txt)
+                live_stream_t = max(0, live_chars // 4)
+
+            card_tool_chars = 0
+            card_think_chars = 0
+            seen_cards = set()
+            seen_tbs = set()
+            try:
+                from ..widgets.cards import AssistantTurnCard
+                from ..widgets.thinking_block import ThinkingBlock
+                cs = self.query_one("#chat-scroll")
+                for c in cs.query(AssistantTurnCard):
+                    seen_cards.add(id(c))
+                    for blk in (getattr(c, "tool_blocks", None) or []):
+                        card_tool_chars += int(getattr(blk, "_token_chars", 0) or 0)
+                for tb in cs.query(ThinkingBlock):
+                    seen_tbs.add(id(tb))
+                    card_think_chars += len(str(getattr(tb, "thinking_text", "") or ""))
+            except Exception:
+                pass
+            if card is not None and id(card) not in seen_cards:
+                for blk in (getattr(card, "tool_blocks", None) or []):
+                    card_tool_chars += int(getattr(blk, "_token_chars", 0) or 0)
+                try:
+                    from ..widgets.thinking_block import ThinkingBlock
+                    for tb in card.query(ThinkingBlock):
+                        if id(tb) not in seen_tbs:
+                            seen_tbs.add(id(tb))
+                            card_think_chars += len(str(getattr(tb, "thinking_text", "") or ""))
+                except Exception:
+                    pass
+                tb_cur = getattr(card, "thinking_block", None)
+                if tb_cur is not None and id(tb_cur) not in seen_tbs:
+                    card_think_chars += len(str(getattr(tb_cur, "thinking_text", "") or ""))
+
+            tool_t = max(int(getattr(self, "_tok_msg_tool_tokens", 0)), card_tool_chars // 4)
+            think_t = max(int(getattr(self, "_tok_msg_think_tokens", 0)), card_think_chars // 4)
+            total_t = int(getattr(self, "_tok_non_tool_tokens", 0)) + tool_t + think_t + draft_t + live_stream_t
+
+            phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+            lim_key = (
+                str(getattr(self, "current_provider", "") or ""),
+                str(getattr(self, "current_model_id", "") or ""),
+                phase,
+            )
+            lim_cache = getattr(self, "_tok_max_ctx_cache", None)
+            if lim_cache is None or lim_cache[0] != lim_key:
+                max_ctx = 128000
+                if hasattr(self, "_dynamic_limit"):
+                    try:
+                        max_ctx = max(1, int(self._dynamic_limit(prefer=phase)))
+                    except Exception:
+                        pass
+                self._tok_max_ctx_cache = (lim_key, max_ctx)
+            else:
+                max_ctx = lim_cache[1]
+            thresh = int(sess_cfg.get("auto_compact_threshold", 97) or 97)
+            fmt_mode = str(ui_cfg.get("token_bar_format", "short") or "short")
+            st = getattr(self, "stats", {}) or {}
+            bar.set_workdir(getattr(self, "workdir", ""))
+            bar.set_tokens(
+                total_t,
+                max_context=max_ctx,
+                threshold_pct=thresh,
+                fmt_mode=fmt_mode,
+                session_in=int(st.get("tokens_in", 0) or 0),
+                session_out=int(st.get("tokens_out", 0) or 0),
+                animate=True,
+            )
+        except Exception:
+            pass
 
 
     def update_meta_bars(self) -> None:

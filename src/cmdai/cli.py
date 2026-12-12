@@ -683,13 +683,15 @@ def handle_serve(host: str = "", port: int = 0) -> int:
 
 def handle_code_command(task_words: List[str], workdir: str) -> int:
     from .core.code_bridge import (
+        _build_isolated_env,
+        _resolve_python_for_root,
         install_cmdai_code,
-        launch_cmdai_code_window,
         resolve_cmdai_code_script,
         run_cmdai_code_headless,
     )
 
-    if not resolve_cmdai_code_script():
+    script_path = resolve_cmdai_code_script()
+    if not script_path:
         try:
             ans = input("CMDAI-CODE is not installed. Install latest version from GitHub? [y/N]: ").strip().lower()
         except EOFError:
@@ -701,27 +703,49 @@ def handle_code_command(task_words: List[str], workdir: str) -> int:
                 print(f"Installation failed: {inst.get('error')}", file=sys.stderr)
                 return 1
             print(f"Installed CMDAI-CODE at {inst.get('script_path')}")
+            script_path = resolve_cmdai_code_script()
         else:
             print("CMDAI-CODE is required for `cmdai code`.", file=sys.stderr)
             return 1
 
-    task_str = " ".join(task_words).strip()
-    if not task_str:
-        res = launch_cmdai_code_window(workdir=workdir)
-        if res.get("ok"):
-            print(f"Launched CMDAI-CODE terminal (PID {res.get('pid')}) in {res.get('workdir')}")
-            return 0
-        print(f"Failed to launch CMDAI-CODE: {res.get('error')}", file=sys.stderr)
+    if not script_path:
+        print("CMDAI-CODE script not found.", file=sys.stderr)
         return 1
 
-    print(f"Delegating to CMDAI-CODE in {workdir}...\n")
-    res = run_cmdai_code_headless(task=task_str, workdir=workdir)
-    if res.get("response"):
-        print(res["response"])
-    if not res.get("ok"):
-        print(f"\nError: {res.get('error')}", file=sys.stderr)
-        return 1
-    return 0
+    task_str = " ".join(task_words).strip()
+    first_sub = task_words[0].lower() if task_words else ""
+
+    # Explicit headless delegation only when user asks for it via -p / --prompt / run
+    if first_sub in ("-p", "--prompt", "run") and len(task_words) > 1:
+        headless_task = " ".join(task_words[1:]).strip()
+        print(f"Delegating to CMDAI-CODE in {workdir}...\n")
+        res = run_cmdai_code_headless(task=headless_task, workdir=workdir)
+        if res.get("response"):
+            print(res["response"])
+        if not res.get("ok"):
+            print(f"\nError: {res.get('error')}", file=sys.stderr)
+            return 1
+        return 0
+
+    # All normal CMDAI-CODE commands (help, tunnel, web, doctor, editor, map, mcp, <dir>, ...)
+    import subprocess
+    code_root = os.path.dirname(os.path.abspath(script_path))
+    py_bin = _resolve_python_for_root(code_root)
+    env = _build_isolated_env(code_root)
+    abs_workdir = os.path.abspath(workdir or os.getcwd())
+    if not task_words:
+        cmd_args = [py_bin, script_path, "--workdir", abs_workdir]
+    elif first_sub in ("help", "-h", "--help"):
+        cmd_args = [py_bin, script_path, *task_words]
+    else:
+        has_wd = any(a == "--workdir" or a.startswith("--workdir=") for a in task_words)
+        cmd_args = [py_bin, script_path] + ([] if has_wd else ["--workdir", abs_workdir]) + list(task_words)
+    proc = subprocess.run(
+        cmd_args,
+        env=env,
+        cwd=abs_workdir,
+    )
+    return int(proc.returncode or 0)
 
 
 def _run_interactive_repl(model_id: str) -> int:
@@ -896,9 +920,9 @@ def main():
     words = _bare_words(sys.argv[1:])
     first = words[0] if words else ""
 
-    # `help` / `-h` / `--help` print CMDAI help. Handled before
-    # argparse so it never falls through to its own "usage: cmdai.py" output.
-    if any(a in _HELP_TOKENS for a in raw_args):
+    # `help` / `-h` / `--help` print CMDAI help, unless the user explicitly asked
+    # for `cmdai code help` (which belongs to CMDAI-CODE).
+    if any(a in _HELP_TOKENS for a in raw_args) and first != "code":
         print_cli_help()
         return
 
@@ -966,21 +990,24 @@ def main():
         sys.exit(handle_serve(host=args.host, port=args.port))
 
     if first == "code":
-        pos = []
+        after_code: List[str] = []
+        found_code = False
         skip = False
         for raw_a in sys.argv[1:]:
-            if skip:
-                skip = False
+            if not found_code:
+                if skip:
+                    skip = False
+                    continue
+                low_a = raw_a.lower()
+                if low_a.startswith("-"):
+                    if "=" not in low_a and low_a in _VALUE_FLAGS:
+                        skip = True
+                    continue
+                if low_a == "code":
+                    found_code = True
                 continue
-            low_a = raw_a.lower()
-            if low_a.startswith("-"):
-                if "=" not in low_a and low_a in _VALUE_FLAGS:
-                    skip = True
-                continue
-            if not pos and low_a == "code":
-                continue
-            pos.append(raw_a)
-        sys.exit(handle_code_command(pos, os.path.abspath(args.workdir)))
+            after_code.append(raw_a)
+        sys.exit(handle_code_command(after_code, os.path.abspath(args.workdir)))
 
     if first == "run" or args.command == "run":
         pos = []

@@ -657,6 +657,8 @@ def inspect_gguf_chat_template(gguf_path: str) -> Optional[ModelCapability]:
 
 
 _MEM_CACHE: Dict[str, ModelCapability] = {}
+# Models whose provider metadata was already re-fetched in this process.
+_REFRESH_ATTEMPTED: set[str] = set()
 
 # Only these survive to disk. A name guess is worth keeping for the current
 # session and not one moment longer: it was the reason `big-pickle` was stuck
@@ -707,33 +709,30 @@ def stronger_source(a: str, b: str) -> bool:
 
 
 def _infer_thinking_from_id(model_id: str) -> bool:
-    """Structural token check for reasoning models when metadata is unavailable."""
-    mid = (model_id or "").lower()
-    if not mid:
-        return False
-    tokens = set(re.split(r"[-_/:.\s]+", mid))
-    if tokens & {"r1", "qwq", "reason", "reasoner", "reasoning", "think", "thinking", "o1", "o3", "o4"}:
-        return True
-    return any(k in mid for k in ("deepseek-r1", "qwq", "reasoning", "thinking"))
+    """Disabled: model names are not proof that a model can reason.
+
+    Capability comes from the provider (`/models`), models.dev, a local chat
+    template, or an observed reasoning channel - never from the name.
+    """
+    return False
 
 
 def _infer_vision_from_id(model_id: str) -> bool:
-    """Dynamic structural token check for vision/multimodal architectures (VLM)."""
-    mid = (model_id or "").lower()
-    if not mid:
-        return False
-    tokens = set(re.split(r"[-_/:.\s]+", mid))
-    # Explicit modality & VLM architecture tokens
-    vlm_tokens = {
-        "vl", "vlm", "vision", "multimodal", "omni", "mmproj",
-        "pixtral", "llava", "molmo", "internvl", "minicpmv",
-        "paligemma", "florence", "qwen2vl", "qwen25vl", "qwen3vl",
-    }
-    if tokens & vlm_tokens:
-        return True
-    if re.search(r"(?:qwen[\d.]*vl|internvl\d*|llava|pixtral|minicpm-?v|\d+b-vl|vl-\d+b|gemma[-_]?4)", mid):
-        return True
+    """Disabled: model names are not proof that a model accepts images.
+
+    Vision comes from provider modalities, models.dev, or a local mmproj file.
+    """
     return False
+
+
+def _is_visual_modality(value: Any) -> bool:
+    """True for broad or MIME-typed image/video modalities (image/png, video/mp4)."""
+    text = str(value or "").strip().lower()
+    return (
+        text in ("image", "vision", "multimodal", "video")
+        or text.startswith("image/")
+        or text.startswith("video/")
+    )
 
 
 def extract_vision_from_payload(item: Dict[str, Any]) -> Optional[bool]:
@@ -759,7 +758,7 @@ def extract_vision_from_payload(item: Dict[str, Any]) -> Optional[bool]:
     if isinstance(arch, dict):
         in_mods = arch.get("input_modalities")
         if isinstance(in_mods, list):
-            return any(str(x).lower() in ("image", "vision", "video", "multimodal") for x in in_mods)
+            return any(_is_visual_modality(x) for x in in_mods)
         modality_str = str(arch.get("modality") or "").lower()
         if "image" in modality_str or "vision" in modality_str:
             return True
@@ -768,13 +767,14 @@ def extract_vision_from_payload(item: Dict[str, Any]) -> Optional[bool]:
     if isinstance(modalities, dict):
         in_mods = modalities.get("input")
         if isinstance(in_mods, list):
-            return any(str(x).lower() in ("image", "vision", "video", "multimodal") for x in in_mods)
+            # OpenCode uses exact MIME types: image/png, video/mp4, application/pdf.
+            return any(_is_visual_modality(x) for x in in_mods)
     elif isinstance(modalities, list):
-        return any(str(x).lower() in ("image", "vision", "video", "multimodal") for x in modalities)
+        return any(_is_visual_modality(x) for x in modalities)
 
     in_mods_top = item.get("input_modalities")
     if isinstance(in_mods_top, list):
-        return any(str(x).lower() in ("image", "vision", "video", "multimodal") for x in in_mods_top)
+        return any(_is_visual_modality(x) for x in in_mods_top)
 
     # 4. Capabilities object or list (Ollama /api/show returns list; OpenCode returns dict)
     caps = item.get("capabilities")
@@ -805,6 +805,70 @@ def extract_vision_from_payload(item: Dict[str, Any]) -> Optional[bool]:
         return True
 
     return None
+
+
+def extract_reasoning_from_payload(item: Dict[str, Any]) -> Tuple[Optional[bool], List[str], bool]:
+    """Read reasoning support from any provider's model metadata.
+
+    Returns ``(supported, efforts, toggle)``:
+    * ``supported`` is tri-state: True/False when the payload says so, None when
+      it says nothing. Callers must not turn None into False.
+    * ``efforts`` are the raw level names published by the provider.
+    * ``toggle`` is True when the model can be switched off/on without a ladder.
+
+    This mirrors OpenCode's models.dev shape:
+    ``capabilities.reasoning = {supported, effort, toggle, budget}``.
+    """
+    if not isinstance(item, dict):
+        return None, [], False
+
+    supported: Optional[bool] = None
+    efforts: List[str] = []
+    toggle = False
+
+    caps = item.get("capabilities")
+    if isinstance(caps, dict):
+        reasoning = caps.get("reasoning")
+        if isinstance(reasoning, bool):
+            supported = reasoning
+        elif isinstance(reasoning, dict):
+            if isinstance(reasoning.get("supported"), bool):
+                supported = reasoning["supported"]
+            raw_effort = reasoning.get("effort")
+            if isinstance(raw_effort, list):
+                efforts = [str(x).strip() for x in raw_effort if str(x).strip()]
+            toggle = bool(reasoning.get("toggle"))
+            budget = reasoning.get("budget")
+            if isinstance(budget, dict) and (budget.get("min") or budget.get("max")):
+                supported = True if supported is None else supported
+    elif isinstance(caps, list):
+        lowered = {str(x).strip().lower() for x in caps}
+        if "reasoning" in lowered or "thinking" in lowered:
+            supported = True
+
+    # models.dev style reasoning options.
+    options = item.get("reasoning_options")
+    if isinstance(options, list) and options:
+        if supported is None:
+            supported = True
+        if not efforts:
+            for opt in options:
+                if isinstance(opt, dict):
+                    val = opt.get("id") or opt.get("value") or opt.get("name")
+                    if val:
+                        efforts.append(str(val).strip())
+
+    # OpenRouter style: supported_parameters names the request fields.
+    params = item.get("supported_parameters")
+    if isinstance(params, list):
+        lowered = {str(x).strip().lower() for x in params}
+        if "reasoning" in lowered or "include_reasoning" in lowered:
+            supported = True
+
+    if isinstance(item.get("reasoning"), bool):
+        supported = item["reasoning"]
+
+    return supported, efforts, toggle
 
 
 def register_model_capability(
@@ -847,7 +911,9 @@ def register_model_capability(
 
     if vision is None:
         cat_vis = _catalog_vision_hint(model_id, provider_id)
-        has_vis = cat_vis if cat_vis is not None else _infer_vision_from_id(model_id)
+        # No name-based guessing: only a catalog answer counts. Unknown stays
+        # False, and the UI still lets the user send an image and report back.
+        has_vis = bool(cat_vis)
     else:
         has_vis = bool(vision)
 
@@ -1099,6 +1165,108 @@ def _capability_from_catalog(model_id: str, provider_id: str) -> Optional[ModelC
     )
 
 
+def refresh_model_capability(
+    provider_id: str,
+    model_id: str,
+    api_key: str = "",
+    timeout: float = 4.0,
+) -> Optional[ModelCapability]:
+    """Re-read one model's vision/reasoning facts from the provider's /models.
+
+    models.dev usually knows a model, but OpenCode Go (and other relays) ship
+    their own ids and publish the real answer only on their own endpoint. A
+    stale cache entry - for example `vision=False` recorded before the provider
+    was asked - would otherwise keep the vision tool disabled forever, because
+    `observed`/cached answers outrank the later `registered` one.
+    """
+    if not provider_id or not model_id:
+        return None
+    cache_key = f"{provider_id}:{model_id}"
+    if cache_key in _REFRESH_ATTEMPTED:
+        return _MEM_CACHE.get(cache_key)
+    _REFRESH_ATTEMPTED.add(cache_key)
+
+    item = _fetch_provider_model_item(provider_id, model_id, api_key, timeout)
+    if item is None:
+        return None
+
+    vis = extract_vision_from_payload(item)
+    reported, efforts, _toggle = extract_reasoning_from_payload(item)
+    ctx = 0
+    try:
+        from .resource_limits import extract_model_context_length
+        ctx = int(extract_model_context_length(item) or 0)
+    except Exception:
+        ctx = 0
+    if vis is None and reported is None and ctx <= 0:
+        return None
+
+    existing = _MEM_CACHE.get(cache_key) or get_model_capability(model_id, provider_id)
+    return register_model_capability(
+        model_id,
+        provider_id=provider_id,
+        thinking=bool(reported) if reported is not None else bool(existing.thinking),
+        levels=(efforts or None) if reported else (existing.levels or None),
+        param_style=("reasoning_effort" if reported else existing.param_style),
+        default_level=existing.default_level or ("medium" if reported else ""),
+        max_budget=existing.max_budget,
+        thinking_tags=existing.thinking_tags,
+        vision=vis if vis is not None else existing.vision,
+        confidence="high",
+        context_limit=ctx or existing.context_limit,
+    )
+
+
+def _fetch_provider_model_item(
+    provider_id: str,
+    model_id: str,
+    api_key: str,
+    timeout: float,
+) -> Optional[Dict[str, Any]]:
+    """GET the provider's /models and return the entry for this model."""
+    if requests is None:
+        return None
+    try:
+        from .providers import PROVIDERS_CATALOG, build_api_url, resolve_provider_base_url
+    except Exception:
+        return None
+    info = PROVIDERS_CATALOG.get(provider_id)
+    if info is None:
+        return None
+    if not bool(getattr(info, "supports_remote_fetch", False)):
+        return None
+    base = resolve_provider_base_url(provider_id, getattr(info, "base_url", "") or "")
+    endpoint = getattr(info, "models_endpoint", "") or "/models"
+    url = build_api_url(base, endpoint)
+    headers = {"Content-Type": "application/json", "User-Agent": "CMDAI-CODE/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["x-api-key"] = api_key
+    wait = max(0.5, min(6.0, float(timeout or 4.0)))
+    try:
+        resp = requests.get(url, headers=headers, timeout=wait)
+        if resp.status_code == 404 and "/v1" not in url.lower() and endpoint == "/models":
+            resp = requests.get(build_api_url(f"{base}/v1", "/models"), headers=headers, timeout=wait)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    items = data.get("data") if isinstance(data.get("data"), list) else data.get("models")
+    if not isinstance(items, list):
+        return None
+    wanted = str(model_id).strip()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or item.get("name") or "").strip()
+        if mid == wanted or (mid and mid.split("/")[-1] == wanted.split("/")[-1]):
+            return item
+    return None
+
+
 def get_model_capability(
     model_id: str,
     provider_id: str = "",
@@ -1132,11 +1300,18 @@ def get_model_capability(
             # If an older name_heuristic cache entry recorded vision=False
             # before vision heuristics or server metadata were updated (e.g.
             # Gemma 4 via LocalLLMAPI), upgrade it instead of staying stuck.
-            if not cached_vis and src == "name_heuristic" and _infer_vision_from_id(model_id):
+            if not cached_vis and src in ("name_heuristic", "registered") and _infer_vision_from_id(model_id):
                 cached_vis = True
                 item = dict(item)
                 item["vision"] = True
                 item["image_param_style"] = "mmproj" if provider_id in ("local_gguf", "localllmapi") else "inline_base64"
+                cache[cache_key] = item
+            if not item.get("thinking", False) and src in ("name_heuristic", "registered") and _infer_thinking_from_id(model_id):
+                item = dict(item)
+                item["thinking"] = True
+                item["levels"] = list(item.get("levels") or ["low", "medium", "high"])
+                item["default_level"] = item.get("default_level") or "medium"
+                item["param_style"] = item.get("param_style") if item.get("param_style") not in (None, "", "none") else "chat_template_kwargs"
                 cache[cache_key] = item
                 _save_cache(cache)
             cap = _build_capability(
@@ -1248,29 +1423,12 @@ def get_model_capability(
                                 _persist(cache_key, cap)
                                 return cap
 
-                            mid_low = model_id.lower()
-                            # Last resort, and it stays cheap to be wrong: a name
-                            # guess is never written to disk, so the next models.dev
-                            # refresh can replace it.
-                            if any(k in mid_low for k in ["o1", "o3", "o4"]):
-                                levels = ["low", "medium", "high", "extra"] if (
-                                    "xhigh" in mid_low or "pro" in mid_low
-                                ) else ["low", "medium", "high"]
-                                param_style = "reasoning_effort"
-                            elif "gemma" in mid_low:
-                                # A boolean switch, not a ladder: off is the
-                                # disabled state, and on means a middle effort.
-                                levels = DEFAULT_LEVELS
-                                param_style = "chat_template_kwargs"
-                            elif any(k in mid_low for k in ["claude-3-7", "claude-3.7", "fable"]):
-                                # Anthropic takes a numeric budget, so the top
-                                # rungs are real here rather than clamped away.
-                                levels = ["low", "medium", "high", "extra", "max"]
-                                param_style = "budget_tokens"
-                            else:
-                                levels = ["low", "medium", "high"]
-                                param_style = "reasoning_effort"
-
+                            # The provider confirmed reasoning but did not
+                            # publish a ladder. models.dev is the only source
+                            # allowed to name levels; otherwise use the generic
+                            # three, never the model's name.
+                            levels = list(DEFAULT_LEVELS)
+                            param_style = "reasoning_effort"
                             cap = _build_capability(
                                 model_id,
                                 thinking=True,
@@ -1279,10 +1437,8 @@ def get_model_capability(
                                 default_level="medium",
                                 vision=has_vision,
                                 image_param_style="inline_base64" if has_vision else "none",
-                                # Not "high". Nothing here was published by
-                                # anyone; the name was read.
                                 confidence="low",
-                                source="name_heuristic",
+                                source="provider_metadata",
                             )
                             _persist(cache_key, cap)
                             return cap
@@ -1365,58 +1521,18 @@ def get_model_capability(
         _persist(cache_key, cap)
         return cap
 
-    mid = model_id.lower()
+    # No name-based fallback. If neither the provider nor models.dev nor a
+    # local template/mmproj said anything, the honest answer is "unknown":
+    # thinking off, vision off, and the UI still lets the user try an image.
     cat_vis = _catalog_vision_hint(model_id, provider_id)
-    has_vision = cat_vis if cat_vis is not None else _infer_vision_from_id(model_id)
-
-    # Name heuristics. Weak evidence, so they are never written to disk: a
-    # guess must be free to be wrong today and replaced tomorrow.
-    if "claude-3-7" in mid or "claude-3.7" in mid or "fable-5" in mid:
-        cap = _build_capability(
-            model_id,
-            thinking=True,
-            param_style="budget_tokens",
-            levels=["low", "medium", "high", "extra", "max"],
-            default_level="medium",
-            max_budget=64000,
-            vision=has_vision,
-            image_param_style="inline_base64" if has_vision else "none",
-        )
-        _persist(cache_key, cap)
-        return cap
-
-    if mid.startswith("o1") or mid.startswith("o3") or mid.startswith("o4") or "reasoning" in mid:
-        cap = _build_capability(
-            model_id,
-            thinking=True,
-            param_style="reasoning_effort",
-            levels=(["low", "medium", "high", "extra"]
-                    if ("xhigh" in mid or "pro" in mid) else ["low", "medium", "high"]),
-            default_level="medium",
-            vision=has_vision,
-            image_param_style="inline_base64" if has_vision else "none",
-        )
-        _persist(cache_key, cap)
-        return cap
-
-    if "r1" in mid or "deepseek-reasoner" in mid or "qwq" in mid or "qwen3" in mid:
-        cap = _build_capability(
-            model_id,
-            thinking=True,
-            param_style="reasoning_effort" if provider_id == "deepseek" else "tag_based",
-            levels=["low", "medium", "high", "extra", "max"],
-            default_level="medium",
-            vision=has_vision,
-            image_param_style="inline_base64" if has_vision else "none",
-        )
-        _persist(cache_key, cap)
-        return cap
-
+    has_vision = bool(cat_vis)
     cap = _build_capability(
         model_id,
         thinking=False,
         vision=has_vision,
         image_param_style="inline_base64" if has_vision else "none",
+        source="unknown",
+        confidence="low",
     )
     _persist(cache_key, cap)
     return cap
